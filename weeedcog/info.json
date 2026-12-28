@@ -12,7 +12,7 @@
         0
     ],
     "name": "weeedcog",
-    "requirements": ["pillow"],
+    "requirements": ["pillow>=9.5.0"],
     "short": "Create comics from channel messages",
     "tags": []
 }

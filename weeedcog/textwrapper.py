@@ -6,6 +6,19 @@
 from PIL import Image, ImageDraw
 
 
+def text_width(draw, text, font):
+    left, _, right, _ = draw.textbbox((0, 0), text, font=font)
+    return right - left
+
+
+def multiline_text_size(draw, text, font):
+    lines = text.split('\n')
+    width = max(text_width(draw, line, font) for line in lines)
+    # Match Pillow 9's multiline_textsize line height and default spacing.
+    line_height = draw.textbbox((0, 0), 'A', font=font)[3]
+    return width, len(lines) * line_height + (len(lines) - 1) * 4
+
+
 class TextWrapper(object):
     """
         Helper class to wrap text in lines, based on given text, font
@@ -29,16 +42,10 @@ class TextWrapper(object):
             )
         )
 
-        self.space_width = self.draw.textsize(
-            text=' ',
-            font=self.font
-        )[0]
+        self.space_width = text_width(self.draw, ' ', self.font)
 
     def get_text_width(self, text):
-        return self.draw.textsize(
-            text=text,
-            font=self.font
-        )[0]
+        return text_width(self.draw, text, self.font)
 
     def wrapped_text(self):
         wrapped_lines = []

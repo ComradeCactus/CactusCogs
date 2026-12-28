@@ -8,7 +8,7 @@ from redbot.core import commands, Config, checks
 from redbot.core.data_manager import bundled_data_path
 from redbot.core.bot import Red
 from PIL import Image, ImageOps, ImageDraw, ImageFont
-from .textwrapper import TextWrapper
+from .textwrapper import TextWrapper, multiline_text_size
 
 
 class WeeedBot(commands.Cog):
@@ -50,18 +50,20 @@ class WeeedBot(commands.Cog):
     # This decorator defines the cog's command group, basically our own
     # namespace where we can make all our commands common words without
     # worrying about command name collisions
-    @commands.group()
+    @commands.hybrid_group(description="Create comics from channel messages.")
     async def weeed(self, ctx: commands.Context):
         """This is the primary cog group. Try ``"""
         pass
 
-    @weeed.group(name='set')
+    @weeed.group(name='set', description="Configure comic settings.")
     @checks.mod()
     async def wset(self, ctx: commands.Context):
         """Configure various WeeedCog settings."""
         pass
 
-    @wset.command()
+    @wset.command(description="View or change the comic background.")
+    @checks.mod()
+    @commands.guild_only()
     async def background_image(self, ctx, filename: str = None):
         """Changes the background to use for the comics, or "list"."""
         if not filename:
@@ -79,7 +81,9 @@ class WeeedBot(commands.Cog):
             else:
                 await ctx.send(f"Couldn't find a background file called '{filename}'")
 
-    @wset.command()
+    @wset.command(description="View or change the comic font.")
+    @checks.mod()
+    @commands.guild_only()
     async def font(self, ctx, filename: str = None):
         """Changes the font to use for the comics, or "list"."""
         if not filename:
@@ -97,7 +101,9 @@ class WeeedBot(commands.Cog):
             else:
                 await ctx.send(f"Couldn't find a font file called '{filename}'")
 
-    @wset.command()
+    @wset.command(description="View or change the comic message limit.")
+    @checks.mod()
+    @commands.guild_only()
     async def max_messages(self, ctx: commands.Context, max: int = None):
         """ The max number of messages you can put in a comic """
         if not max:
@@ -114,7 +120,9 @@ class WeeedBot(commands.Cog):
             new_max = await self.config.guild(ctx.guild).max_messages()
             await ctx.send(f"max_messages for this guild is now set to {new_max}")
 
-    @wset.command()
+    @wset.command(description="View or change text sent with comics.")
+    @checks.mod()
+    @commands.guild_only()
     async def comic_text(self, ctx: commands.Context, *, text: str = None):
         """ Optional text element to accompany the post e.g. "Whoa, here's a comic:", or 'none' """
         if not text:
@@ -222,13 +230,19 @@ class WeeedBot(commands.Cog):
     # should be the last N messages where N is the number of messages in the
     # past 120 seconds or until there's a gap greater than 20 seconds between
     # any message and the one prior
-    @weeed.command()
-    async def comic(self, ctx: commands.Context, count: int, message_id: int = None):
+    @weeed.command(description="Create a comic from channel messages.")
+    @commands.guild_only()
+    @discord.app_commands.describe(
+        count="Number of messages to include.",
+        message_id="Optional ID of the last message to include.",
+    )
+    async def comic(self, ctx: commands.Context, count: int, message_id: str = None):
         """
             Generates a comic using the last specified number of messages. Can optionally send a message ID as well
             and it will grab that message and the specified number prior to it. If "comic_text" option is set,
             the comic will be accompanied by that configured text.
         """
+        await ctx.defer()
         server_cfg = self.config.guild(ctx.guild)
         max_messages = await server_cfg.max_messages()
         background_image = await server_cfg.background_image()
@@ -245,6 +259,12 @@ class WeeedBot(commands.Cog):
         elif count not in range(1, max_messages+1):
             await ctx.send("What to heck are u doin??? The number needs to be between 1 and 10.")
             return
+        if message_id:
+            try:
+                message_id = int(message_id)
+            except ValueError:
+                await ctx.send("The message ID must be a number.")
+                return
         # TODO: also make the messages either configurable, i18n, or both
         # So if we're passed a message ID as a second argument...
         if message_id:
@@ -266,9 +286,11 @@ class WeeedBot(commands.Cog):
         else:
             anchor_msg = ctx.message
         # Get the specified number of messages using ctx.history()
-        messages = await ctx.history(before=anchor_msg,
-                                     limit=count,
-                                     oldest_first=False).flatten()
+        messages = [
+            message async for message in ctx.history(
+                before=anchor_msg, limit=count, oldest_first=False
+            )
+        ]
         messages.reverse()
         # Again, if given a message ID, we need to get the history but also
         # add the message with the ID that was passed and, since we're using
@@ -336,7 +358,7 @@ class WeeedBot(commands.Cog):
                                     )
             # Now we find out how tall the left side text is so we can scale
             # the chars properly beneath it.
-            (_, left_text_height) = draw.multiline_textsize(left_text, font=font)
+            (_, left_text_height) = multiline_text_size(draw, left_text, font)
             # We also need to calculate the right side text height because we
             # have the two chars scaled to be as tall as the space left beneath
             # both of the rendered text blocks
@@ -351,7 +373,7 @@ class WeeedBot(commands.Cog):
                     )
                 # left side buffer is rendered text width + text_buffer and find
                 # the difference between that and panel_width
-                (right_text_width, right_text_height) = draw.multiline_textsize(right_text, font=font)
+                (right_text_width, right_text_height) = multiline_text_size(draw, right_text, font)
             # Left side character time
             # We want to thumbnail the character to fit between the bottom of
             # the left text and the bottom of the panel, taking into account
