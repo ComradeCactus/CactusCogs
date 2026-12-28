@@ -1,11 +1,16 @@
 import asyncio
+import base64
+import binascii
+import logging
 import re
 from dataclasses import dataclass, field
 from io import BytesIO
 from urllib.parse import urlsplit
 
 import aiohttp
+import discord
 from PIL import Image, UnidentifiedImageError
+from thumbhash import thumb_hash_to_rgba
 
 
 EMOJI_RE = re.compile(r"<(a?):([a-zA-Z0-9_]+):([0-9]+)>")
@@ -15,23 +20,20 @@ MAX_EMOJI_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_PIXELS = 16_000_000
+log = logging.getLogger("red.cactuscogs.weeedcog")
 
 
-def is_video_only(message):
-    return (
-        not message.content.strip()
-        and bool(message.attachments)
-        and all(
-            (attachment.content_type or "").startswith("video/")
-            or (
-                attachment.content_type is None
-                and getattr(attachment, "filename", "").lower().endswith(
-                    (".mp4", ".mov", ".webm", ".m4v")
-                )
-            )
-            for attachment in message.attachments
+def _is_video(attachment):
+    return (attachment.content_type or "").startswith("video/") or (
+        attachment.content_type is None
+        and getattr(attachment, "filename", "").lower().endswith(
+            (".mp4", ".mov", ".webm", ".m4v")
         )
     )
+
+
+def has_video(message):
+    return any(_is_video(attachment) for attachment in message.attachments)
 
 
 class MediaUnavailable(Exception):
@@ -45,10 +47,13 @@ class ComicMedia:
     spoilers: set = field(default_factory=set)
     unavailable_images: set = field(default_factory=set)
     unavailable: int = 0
+    budget: list = field(default_factory=lambda: [0])
 
 
 def _image_attachment(message):
     for attachment in message.attachments:
+        if _is_video(attachment):
+            continue
         content_type = attachment.content_type
         if (content_type and content_type.startswith("image/")) or (
             content_type is None and attachment.width and attachment.height
@@ -134,7 +139,7 @@ async def load_media(messages):
     if not emoji_urls and not image_urls:
         return result
 
-    budget = [0]
+    budget = result.budget
     failed_emojis = set()
     semaphore = asyncio.Semaphore(4)
     timeout = aiohttp.ClientTimeout(total=8)
@@ -179,3 +184,128 @@ async def load_media(messages):
                     result.unavailable_images.add(key)
                     result.unavailable += 1
     return result
+
+
+def _decode_placeholder(value):
+    if not isinstance(value, str) or len(value) > 256:
+        raise MediaUnavailable("Invalid video placeholder")
+    try:
+        data = base64.b64decode(value, validate=True)
+        width, height, pixels = thumb_hash_to_rgba(data)
+        image = Image.frombytes("RGBA", (width, height), pixels)
+        image.thumbnail((96, 96), Image.Resampling.LANCZOS)
+        scale = 96 / max(image.size)
+        return image.resize(
+            (max(1, round(image.width * scale)), max(1, round(image.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    except (binascii.Error, ValueError, TypeError) as error:
+        raise MediaUnavailable("Invalid video placeholder") from error
+
+
+def _video_embed(source, attachment):
+    for embed in getattr(source, "embeds", ()):
+        video = getattr(embed, "video", None)
+        urls = {url for url in (getattr(video, "url", None), getattr(video, "proxy_url", None)) if url}
+        if attachment.url in urls or getattr(attachment, "proxy_url", None) in urls:
+            return embed
+    return None
+
+
+async def load_video_previews(entries, result, bot):
+    candidates = []
+    spoilers = set()
+    for index, (action, source) in enumerate(entries):
+        attachment = next((item for item in source.attachments if _is_video(item)), None)
+        if attachment is None:
+            continue
+        if attachment.is_spoiler():
+            spoilers.add(index)
+        elif index not in result.images:
+            if len(result.images) + len(candidates) >= MAX_IMAGES:
+                result.unavailable += 1
+            else:
+                candidates.append((index, action, source, attachment))
+    if not candidates:
+        return spoilers
+
+    raw_tasks = {}
+    semaphore = asyncio.Semaphore(4)
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(
+        timeout=timeout, auto_decompress=False, headers={"Accept-Encoding": "identity"}
+    ) as session:
+        async def raw_message(action):
+            key = (action.channel.id, action.id)
+            if key not in raw_tasks:
+                async def fetch():
+                    async with semaphore:
+                        return await asyncio.wait_for(bot.http.get_message(*key), timeout=8)
+                raw_tasks[key] = asyncio.create_task(fetch())
+            return await raw_tasks[key]
+
+        async def preview(index, action, source, attachment):
+            embed = _video_embed(source, attachment)
+            thumbnail = getattr(embed, "thumbnail", None)
+            video = getattr(embed, "video", None)
+            url = getattr(thumbnail, "proxy_url", None) or getattr(thumbnail, "url", None)
+            placeholder = getattr(thumbnail, "placeholder", None) or getattr(video, "placeholder", None)
+            if url:
+                try:
+                    async with semaphore:
+                        data = await _download(session, url, MAX_IMAGE_BYTES, result.budget)
+                    result.images[index] = await asyncio.get_running_loop().run_in_executor(
+                        None, _decode_image, data, 96
+                    )
+                    return
+                except (MediaUnavailable, aiohttp.ClientError, asyncio.TimeoutError) as error:
+                    log.warning("Could not retrieve a video thumbnail: %s", type(error).__name__)
+            if not placeholder:
+                try:
+                    raw = await raw_message(action)
+                    if source is not action:
+                        snapshot_index = next(
+                            i for i, snapshot in enumerate(action.message_snapshots)
+                            if snapshot is source
+                        )
+                        raw = raw["message_snapshots"][snapshot_index]["message"]
+                    raw_attachment = next(
+                        (item for item in raw.get("attachments", ())
+                         if str(item.get("id")) == str(attachment.id)), {}
+                    )
+                    raw_thumbnail = raw_attachment.get("thumbnail") or {}
+                    url = raw_thumbnail.get("proxy_url") or raw_thumbnail.get("url")
+                    placeholder = raw_thumbnail.get("placeholder") or raw_attachment.get("placeholder")
+                except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError,
+                        KeyError, IndexError, OSError) as error:
+                    log.warning("Could not retrieve video preview metadata: %s", type(error).__name__)
+                    result.unavailable += 1
+                else:
+                    if url:
+                        try:
+                            async with semaphore:
+                                data = await _download(session, url, MAX_IMAGE_BYTES, result.budget)
+                            result.images[index] = await asyncio.get_running_loop().run_in_executor(
+                                None, _decode_image, data, 96
+                            )
+                            return
+                        except (MediaUnavailable, aiohttp.ClientError, asyncio.TimeoutError) as error:
+                            log.warning("Could not retrieve a video thumbnail: %s", type(error).__name__)
+                            if not placeholder:
+                                result.unavailable += 1
+            if placeholder:
+                try:
+                    result.images[index] = await asyncio.get_running_loop().run_in_executor(
+                        None, _decode_placeholder, placeholder
+                    )
+                except MediaUnavailable:
+                    log.warning("Could not decode a video placeholder")
+                    result.unavailable += 1
+
+        tasks = [asyncio.create_task(preview(*candidate)) for candidate in candidates]
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=30)
+        except asyncio.TimeoutError:
+            log.warning("Timed out while retrieving video previews")
+            result.unavailable += sum(index not in result.images for index, *_ in candidates)
+    return spoilers

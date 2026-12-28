@@ -13,7 +13,7 @@ import weeedcog.media as media
 import weeedcog.textwrapper as textwrapper
 import weeedcog.weeed as weeed
 from weeedcog.formatting import emoji_only_size, emoji_spans, format_urls
-from weeedcog.media import ComicMedia, is_video_only
+from weeedcog.media import ComicMedia
 from weeedcog.textwrapper import InlineText, UnicodeEmojiRenderer
 from weeedcog.weeed import WeeedBot
 
@@ -261,6 +261,7 @@ def test_forwarded_custom_emoji_and_image_are_loaded_from_snapshot(monkeypatch):
 @pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
 def test_forwarded_video_and_unicode_emoji_keep_regular_behavior(monkeypatch):
     monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    monkeypatch.setattr(weeed, "load_video_previews", AsyncMock(return_value=set()))
     video = SimpleNamespace(content_type="video/mp4", filename="video.mp4")
     messages = [forwarded_message("", [video]), forwarded_message("😀")]
 
@@ -270,7 +271,8 @@ def test_forwarded_video_and_unicode_emoji_keep_regular_behavior(monkeypatch):
     panels, unavailable, errors = asyncio.run(build())
     entries = [entry for panel in panels for entry in panel]
     assert not unavailable and not errors
-    assert entries[0]["text"] == "⏩ 📹"
+    assert entries[0]["text"] == "⏩"
+    assert max(entries[0]["image"].size) == 96
     assert entries[1]["text"] == "⏩"
     assert max(entries[1]["image"].size) == 96
 
@@ -372,20 +374,10 @@ def test_urls_show_only_hostnames(text, expected):
     assert format_urls(text) == expected
 
 
-def test_video_only_requires_no_text_or_other_attachment():
-    video = SimpleNamespace(content_type="video/mp4", filename="video.mp4")
-    image = SimpleNamespace(content_type="image/png", filename="image.png")
-
-    assert is_video_only(make_message("  ", [video]))
-    assert is_video_only(make_message("", [video, video]))
-    assert not is_video_only(make_message("caption", [video]))
-    assert not is_video_only(make_message("", [video, image]))
-    assert not is_video_only(make_message(""))
-
-
 @pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
 def test_video_and_urls_are_processed_into_renderable_emoji(monkeypatch):
     monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    monkeypatch.setattr(weeed, "load_video_previews", AsyncMock(return_value=set()))
     video = SimpleNamespace(content_type="video/mp4", filename="video.mp4")
     messages = [
         make_message("", [video], 1),
@@ -397,10 +389,40 @@ def test_video_and_urls_are_processed_into_renderable_emoji(monkeypatch):
 
     panels, unavailable, errors = asyncio.run(build())
     assert not unavailable and not errors
-    assert panels[0][0]["text"] == "📹"
-    assert panels[0][0]["layout"].line_height == 18
+    assert panels[0][0]["text"] == ""
+    assert max(panels[0][0]["image"].size) == 96
     assert panels[0][1]["text"] == "See 🔗 example.com"
     assert any(not isinstance(part, str) for part in panels[0][1]["layout"].lines[0][0])
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+def test_video_caption_keeps_text_with_large_camera_fallback(monkeypatch):
+    monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    monkeypatch.setattr(weeed, "load_video_previews", AsyncMock(return_value=set()))
+    video = SimpleNamespace(content_type="video/mp4", filename="video.mp4")
+    item = make_message("Watch this", [video])
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([item])
+
+    panels, unavailable, errors = asyncio.run(build())
+    assert not unavailable and not errors
+    assert panels[0][0]["text"] == "Watch this"
+    assert max(panels[0][0]["image"].size) == 96
+
+
+def test_spoiler_video_is_omitted_in_comic(monkeypatch):
+    monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    monkeypatch.setattr(weeed, "load_video_previews", AsyncMock(return_value={0}))
+    item = make_message("", [SimpleNamespace(content_type="video/mp4")])
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([item])
+
+    panels, unavailable, errors = asyncio.run(build())
+    assert not unavailable and not errors
+    assert panels[0][0]["text"] == "[spoiler video omitted]"
+    assert panels[0][0]["image"] is None
 
 
 @pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")

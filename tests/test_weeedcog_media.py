@@ -1,11 +1,13 @@
 import asyncio
+import base64
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, features
+from thumbhash import rgba_to_thumb_hash
 
 import weeedcog.media as media
 import weeedcog.weeed as weeed
@@ -243,6 +245,187 @@ def test_custom_emoji_retains_image_sized_source(monkeypatch):
     assert result.emojis["123"].size == (96, 96)
     downloader.assert_awaited_once()
     assert downloader.await_args.args[1].endswith("/123.png?size=128")
+
+
+def video_attachment(id=123, spoiler=False):
+    return SimpleNamespace(
+        id=id, content_type="video/mp4", filename="video.mp4",
+        url=f"https://cdn.discordapp.com/attachments/{id}/video.mp4",
+        proxy_url=f"https://media.discordapp.net/attachments/{id}/video.mp4",
+        is_spoiler=lambda: spoiler,
+    )
+
+
+def thumbhash_placeholder():
+    return base64.b64encode(rgba_to_thumb_hash(1, 1, bytes([255, 0, 0, 255]))).decode()
+
+
+def test_video_preview_uses_embed_thumbnail_before_raw_fetch(monkeypatch):
+    item = message("caption", [video_attachment()])
+    item.embeds = [SimpleNamespace(
+        video=SimpleNamespace(url=item.attachments[0].url, proxy_url=None),
+        thumbnail=SimpleNamespace(
+            proxy_url="https://media.discordapp.net/thumbnail.png", placeholder=None,
+        ),
+    )]
+    downloader = AsyncMock(return_value=image_bytes())
+    monkeypatch.setattr(media, "_download", downloader)
+    bot = SimpleNamespace(http=SimpleNamespace(get_message=AsyncMock()))
+    result = ComicMedia()
+
+    spoilers = asyncio.run(media.load_video_previews([(item, item)], result, bot))
+
+    assert not spoilers and result.images[0].size == (32, 32)
+    assert result.unavailable == 0
+    bot.http.get_message.assert_not_awaited()
+
+
+def test_video_placeholders_include_forwarded_snapshots_and_deduplicate_fetch():
+    video = video_attachment()
+    snapshot = message("", [video_attachment(456)])
+    item = message("", [video])
+    item.id = 42
+    item.channel = SimpleNamespace(id=99)
+    item.message_snapshots = [snapshot]
+    placeholder = thumbhash_placeholder()
+    bot = SimpleNamespace(http=SimpleNamespace(get_message=AsyncMock(return_value={
+        "attachments": [{"id": "123", "placeholder": placeholder}],
+        "message_snapshots": [{"message": {
+            "attachments": [{"id": "456", "placeholder": placeholder}],
+        }}],
+    })))
+    result = ComicMedia()
+
+    asyncio.run(media.load_video_previews([(item, item), (item, snapshot)], result, bot))
+
+    assert result.unavailable == 0
+    assert [result.images[i].size for i in (0, 1)] == [(96, 96), (96, 96)]
+    bot.http.get_message.assert_awaited_once_with(99, 42)
+
+
+def test_video_failed_thumbnail_uses_raw_placeholder(monkeypatch):
+    item = message("", [video_attachment()])
+    item.id = 42
+    item.channel = SimpleNamespace(id=99)
+    item.embeds = [SimpleNamespace(
+        video=SimpleNamespace(url=item.attachments[0].url, proxy_url=None),
+        thumbnail=SimpleNamespace(
+            proxy_url="https://media.discordapp.net/thumbnail.png", placeholder=None,
+        ),
+    )]
+    monkeypatch.setattr(media, "_download", AsyncMock(side_effect=MediaUnavailable("missing")))
+    bot = SimpleNamespace(http=SimpleNamespace(get_message=AsyncMock(return_value={
+        "attachments": [{"id": "123", "placeholder": thumbhash_placeholder()}],
+    })))
+    result = ComicMedia()
+
+    asyncio.run(media.load_video_previews([(item, item)], result, bot))
+
+    assert result.images[0].size == (96, 96)
+    assert result.unavailable == 0
+
+
+def test_video_spoiler_and_invalid_placeholder_do_not_expose_video():
+    hidden = message("", [video_attachment(spoiler=True)])
+    item = message("", [video_attachment(456)])
+    item.id = 42
+    item.channel = SimpleNamespace(id=99)
+    bot = SimpleNamespace(http=SimpleNamespace(get_message=AsyncMock(return_value={
+        "attachments": [{"id": "456", "placeholder": "not-base64!"}],
+    })))
+    result = ComicMedia()
+
+    spoilers = asyncio.run(media.load_video_previews([(hidden, hidden), (item, item)], result, bot))
+
+    assert spoilers == {0}
+    assert not result.images and result.unavailable == 1
+    bot.http.get_message.assert_awaited_once()
+
+
+def test_untyped_video_is_not_downloaded_as_an_image(monkeypatch):
+    video = video_attachment()
+    video.content_type = None
+    video.width, video.height = 1920, 1080
+    downloader = AsyncMock()
+    monkeypatch.setattr(media, "_download", downloader)
+
+    result = asyncio.run(media.load_media([message("", [video])]))
+
+    assert not result.images and result.unavailable == 0
+    downloader.assert_not_awaited()
+
+
+def test_video_preview_fetch_failure_is_reported():
+    item = message("", [video_attachment()])
+    item.id = 42
+    item.channel = SimpleNamespace(id=99)
+    bot = SimpleNamespace(http=SimpleNamespace(get_message=AsyncMock(side_effect=OSError("offline"))))
+    result = ComicMedia()
+
+    asyncio.run(media.load_video_previews([(item, item)], result, bot))
+
+    assert not result.images and result.unavailable == 1
+
+
+def test_video_raw_thumbnail_is_fetched_before_placeholder(monkeypatch):
+    item = message("", [video_attachment()])
+    item.id = 42
+    item.channel = SimpleNamespace(id=99)
+    bot = SimpleNamespace(http=SimpleNamespace(get_message=AsyncMock(return_value={
+        "attachments": [{
+            "id": "123", "placeholder": thumbhash_placeholder(),
+            "thumbnail": {"proxy_url": "https://media.discordapp.net/poster.png"},
+        }],
+    })))
+    downloader = AsyncMock(return_value=image_bytes("blue"))
+    monkeypatch.setattr(media, "_download", downloader)
+    result = ComicMedia()
+
+    asyncio.run(media.load_video_previews([(item, item)], result, bot))
+
+    assert result.images[0].getpixel((0, 0)) == (0, 0, 255, 255)
+    assert result.unavailable == 0
+    assert downloader.await_args.args[1] == "https://media.discordapp.net/poster.png"
+
+
+def test_video_raw_thumbnail_failure_uses_placeholder(monkeypatch):
+    item = message("", [video_attachment()])
+    item.id = 42
+    item.channel = SimpleNamespace(id=99)
+    bot = SimpleNamespace(http=SimpleNamespace(get_message=AsyncMock(return_value={
+        "attachments": [{
+            "id": "123", "placeholder": thumbhash_placeholder(),
+            "thumbnail": {"proxy_url": "https://media.discordapp.net/poster.png"},
+        }],
+    })))
+    monkeypatch.setattr(media, "_download", AsyncMock(side_effect=MediaUnavailable("missing")))
+    result = ComicMedia()
+
+    asyncio.run(media.load_video_previews([(item, item)], result, bot))
+
+    assert result.images[0].size == (96, 96)
+    assert result.unavailable == 0
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+def test_video_without_preview_renders_large_camera_with_caption():
+    item = message("a caption", [video_attachment()])
+    item.id = 42
+    item.channel = SimpleNamespace(id=99)
+    item.guild = SimpleNamespace()
+    bot = SimpleNamespace(http=SimpleNamespace(get_message=AsyncMock(return_value={
+        "attachments": [{"id": "123"}],
+    })))
+
+    async def build():
+        cog = make_cog()
+        cog.bot = bot
+        return await cog._messages_to_comicdata([item])
+
+    panels, unavailable, errors = asyncio.run(build())
+    assert not unavailable and not errors
+    assert panels[0][0]["text"] == "a caption"
+    assert max(panels[0][0]["image"].size) == 96
 
 
 def make_cog():

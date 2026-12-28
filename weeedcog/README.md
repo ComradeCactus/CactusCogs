@@ -19,9 +19,12 @@ image attachment is shown above its character at up to 96 × 96 pixels. Animated
 uses its first frame. Image links and embedded previews are not included. Spoiler
 images are omitted and marked in the comic.
 
-Video-only attachments are represented by a camera emoji without downloading the
-video. Links in message text are reduced to a link emoji and hostname; their paths,
-queries, fragments, credentials, and ports are not rendered or fetched.
+Video attachments show a Discord thumbnail or a low-resolution placeholder above
+the character. If neither is available, a large camera emoji is shown instead.
+Spoiler videos are omitted. Videos are not downloaded or decoded; fetching a video
+placeholder may require an additional Discord API request. Links in message text
+are reduced to a link emoji and hostname; their paths, queries, fragments,
+credentials, and ports are not rendered or fetched.
 
 Forwarded messages use the forwarder's character and are prefixed with ⏩. Their
 text, emoji, and attachments are handled like ordinary messages. Forwarded-message

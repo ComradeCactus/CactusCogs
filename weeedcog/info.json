@@ -12,7 +12,7 @@
         0
     ],
     "name": "weeedcog",
-    "requirements": ["pillow>=9.5.0", "emoji>=2.0.0", "linkify-it-py>=2.0.0"],
+    "requirements": ["pillow>=9.5.0", "emoji>=2.0.0", "linkify-it-py>=2.0.0", "thumbhash-rs>=0.1.0"],
     "short": "Create comics from channel messages",
     "tags": []
 }
