@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import discord
 import pytest
 from PIL import Image, ImageDraw, ImageFont, features
 from thumbhash import rgba_to_thumb_hash
@@ -104,6 +105,93 @@ def test_image_count_and_size_limits_are_reported(monkeypatch):
     assert set(result.images) == {0}
     assert result.unavailable_images == {1, 2}
     assert result.unavailable == 2
+    downloader.assert_awaited_once()
+
+
+def sticker(format_type=1, name="wave"):
+    return discord.StickerItem(
+        state=None, data={"id": "123", "name": name, "format_type": format_type},
+    )
+
+
+@pytest.mark.parametrize("format_type", [1, 2, 4])
+def test_sticker_uses_first_frame_and_image_limits(monkeypatch, format_type):
+    output = BytesIO()
+    first = Image.new("RGB", (192, 96), "red")
+    file_format = "GIF" if format_type == 4 else "PNG"
+    first.save(
+        output, format=file_format, save_all=True,
+        append_images=[Image.new("RGB", first.size, "blue")],
+    )
+    downloader = AsyncMock(return_value=output.getvalue())
+    monkeypatch.setattr(media, "_download", downloader)
+    item = message()
+    item.stickers = [sticker(format_type)]
+
+    result = asyncio.run(media.load_media([item]))
+
+    assert result.images[0].size == (96, 48)
+    assert result.images[0].getpixel((0, 0))[:3] == (255, 0, 0)
+    assert not result.unavailable_stickers and result.unavailable == 0
+    assert downloader.await_args.args[1] == item.stickers[0].url
+    assert downloader.await_args.args[2] == media.MAX_IMAGE_BYTES
+
+
+def test_sticker_fallback_and_image_priority(monkeypatch):
+    downloader = AsyncMock(return_value=image_bytes())
+    monkeypatch.setattr(media, "_download", downloader)
+    unsupported = message()
+    unsupported.stickers = [sticker(3)]
+    with_image = message(attachments=[attachment("https://cdn.discordapp.com/image")])
+    with_image.stickers = [sticker()]
+    with_spoiler = message(attachments=[attachment("https://cdn.discordapp.com/secret", spoiler=True)])
+    with_spoiler.stickers = [sticker()]
+
+    result = asyncio.run(media.load_media([unsupported, with_image, with_spoiler]))
+
+    assert result.unavailable_stickers == {0: "wave"}
+    assert result.unavailable == 1
+    assert result.spoilers == {2}
+    assert set(result.images) == {1}
+    downloader.assert_awaited_once()
+
+
+def test_sticker_uses_first_supported_format(monkeypatch):
+    downloader = AsyncMock(return_value=image_bytes())
+    monkeypatch.setattr(media, "_download", downloader)
+    item = message()
+    item.stickers = [sticker(3), sticker(1)]
+
+    result = asyncio.run(media.load_media([item]))
+
+    assert set(result.images) == {0} and result.unavailable == 0
+    assert downloader.await_args.args[1] == item.stickers[1].url
+
+
+def test_failed_sticker_is_reported(monkeypatch):
+    monkeypatch.setattr(media, "_download", AsyncMock(side_effect=MediaUnavailable("missing")))
+    item = message()
+    item.stickers = [sticker()]
+
+    result = asyncio.run(media.load_media([item]))
+
+    assert result.unavailable_stickers == {0: "wave"}
+    assert result.unavailable == 1
+    assert not result.images and not result.unavailable_images
+
+
+def test_sticker_shares_image_count_limit(monkeypatch):
+    monkeypatch.setattr(media, "MAX_IMAGES", 1)
+    downloader = AsyncMock(return_value=image_bytes())
+    monkeypatch.setattr(media, "_download", downloader)
+    first = message(attachments=[attachment("https://cdn.discordapp.com/image")])
+    second = message()
+    second.stickers = [sticker()]
+
+    result = asyncio.run(media.load_media([first, second]))
+
+    assert set(result.images) == {0}
+    assert result.unavailable_stickers == {1: "wave"} and result.unavailable == 1
     downloader.assert_awaited_once()
 
 
@@ -438,6 +526,42 @@ def make_cog():
     )
     cog.config = SimpleNamespace(guild=lambda guild: config)
     return cog
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+def test_sticker_preserves_inline_emoji_and_forwarded_stickers(monkeypatch):
+    output = BytesIO()
+    Image.new("RGB", (192, 192), "red").save(output, "PNG")
+    monkeypatch.setattr(media, "_download", AsyncMock(return_value=output.getvalue()))
+    first = message("😀")
+    first.stickers = [sticker()]
+    forwarded = message()
+    snapshot = message()
+    snapshot.stickers = [sticker()]
+    forwarded.message_snapshots = [snapshot]
+    first.guild = forwarded.guild = SimpleNamespace()
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([first, forwarded])
+
+    panels, unavailable, errors = asyncio.run(build())
+    entries = [entry for panel in panels for entry in panel]
+    assert not unavailable and not errors
+    assert entries[0]["text"] == "😀" and entries[0]["image"].size == (96, 96)
+    assert max(entries[0]["layout"].lines[0][0][0].size) == 16
+    assert entries[1]["text"] == "⏩" and entries[1]["image"].size == (96, 96)
+
+
+def test_unavailable_sticker_is_labeled_in_comic():
+    item = message("caption", guild=SimpleNamespace())
+    item.stickers = [sticker(3)]
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([item])
+
+    panels, unavailable, errors = asyncio.run(build())
+    assert unavailable == 1 and not errors
+    assert panels[0][0]["text"] == "caption\n[sticker unavailable: wave]"
 
 
 def test_image_only_and_inline_emoji_render_in_comic(monkeypatch):

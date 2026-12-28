@@ -46,6 +46,7 @@ class ComicMedia:
     images: dict = field(default_factory=dict)
     spoilers: set = field(default_factory=set)
     unavailable_images: set = field(default_factory=set)
+    unavailable_stickers: dict = field(default_factory=dict)
     unavailable: int = 0
     budget: list = field(default_factory=lambda: [0])
 
@@ -111,8 +112,13 @@ async def load_media(messages):
     result = ComicMedia()
     emoji_urls = {}
     image_urls = {}
+    sticker_names = {}
     for index, message in enumerate(messages):
-        emoji_size = 128 if not message.attachments and EMOJI_RE.fullmatch(message.content.strip()) else 32
+        stickers = getattr(message, "stickers", ())
+        emoji_size = (
+            128 if not message.attachments and not stickers
+            and EMOJI_RE.fullmatch(message.content.strip()) else 32
+        )
         for match in EMOJI_RE.finditer(message.content):
             animated, _, emoji_id = match.groups()
             if emoji_id in emoji_urls and emoji_urls[emoji_id][1] >= emoji_size:
@@ -126,15 +132,25 @@ async def load_media(messages):
                 emoji_size,
             )
         attachment = _image_attachment(message)
-        if attachment is None:
-            continue
-        if attachment.is_spoiler():
-            result.spoilers.add(index)
-        elif len(image_urls) >= MAX_IMAGES or attachment.size > MAX_IMAGE_BYTES:
-            result.unavailable_images.add(index)
-            result.unavailable += 1
-        else:
-            image_urls[index] = attachment.url
+        if attachment is not None:
+            if attachment.is_spoiler():
+                result.spoilers.add(index)
+            elif len(image_urls) >= MAX_IMAGES or attachment.size > MAX_IMAGE_BYTES:
+                result.unavailable_images.add(index)
+                result.unavailable += 1
+            else:
+                image_urls[index] = attachment.url
+        elif stickers:
+            sticker = next(
+                (item for item in stickers if item.format.name in ("png", "apng", "gif")),
+                stickers[0],
+            )
+            if sticker.format.name not in ("png", "apng", "gif") or len(image_urls) >= MAX_IMAGES:
+                result.unavailable_stickers[index] = sticker.name
+                result.unavailable += 1
+            else:
+                image_urls[index] = sticker.url
+                sticker_names[index] = sticker.name
 
     if not emoji_urls and not image_urls:
         return result
@@ -159,6 +175,8 @@ async def load_media(messages):
                     result.unavailable += 1
                     if is_emoji:
                         failed_emojis.add(key)
+                    elif key in sticker_names:
+                        result.unavailable_stickers[key] = sticker_names[key]
                     else:
                         result.unavailable_images.add(key)
                     return
@@ -180,8 +198,12 @@ async def load_media(messages):
                 if key not in result.emojis and key not in failed_emojis:
                     result.unavailable += 1
             for key in image_urls:
-                if key not in result.images and key not in result.unavailable_images:
-                    result.unavailable_images.add(key)
+                if (key not in result.images and key not in result.unavailable_images
+                        and key not in result.unavailable_stickers):
+                    if key in sticker_names:
+                        result.unavailable_stickers[key] = sticker_names[key]
+                    else:
+                        result.unavailable_images.add(key)
                     result.unavailable += 1
     return result
 

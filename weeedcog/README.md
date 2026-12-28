@@ -12,12 +12,16 @@ Moderators can configure the background, font, message limit, and accompanying t
 with `[p]weeed set` or `/weeed set`.
 
 Unicode and custom Discord emoji are rendered inline. A message containing only one
-emoji and whitespace, with no attachments, shows it above the character at up to
+emoji and whitespace, with no attachments or stickers, shows it above the character at up to
 96 × 96 pixels, like an image. Messages containing two to seven emoji and whitespace,
-with no attachments, use 21-pixel emoji; other messages use 16-pixel emoji. The first
+with no attachments or stickers, use 21-pixel emoji; other messages use 16-pixel emoji. The first
 image attachment is shown above its character at up to 96 × 96 pixels. Animated media
 uses its first frame. Image links and embedded previews are not included. Spoiler
 images are omitted and marked in the comic.
+
+The first supported Discord sticker is shown above its character like an image when there is
+no image attachment. PNG, APNG, and GIF stickers are supported; Lottie stickers
+are labeled as unavailable. Animated stickers use their first frame.
 
 Video attachments show a Discord thumbnail or a low-resolution placeholder above
 the character. If neither is available, a large camera emoji is shown instead.
@@ -32,7 +36,8 @@ snapshots require discord.py 2.5 or newer.
 
 Unavailable or oversized media is marked or replaced with its emoji name, and reported
 after the comic. Downloads are limited to 50 distinct custom emoji, 40 images, and
-32 MiB total per comic; individual images are limited to 8 MiB and 16 million pixels.
+32 MiB total per comic; individual images and stickers are limited to 8 MiB and
+16 million pixels. Stickers count toward the image limit.
 
 To enable slash commands, the bot owner can run `[p]slash enable weeed` followed by
 `[p]slash sync` after loading the cog.

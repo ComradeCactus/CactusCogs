@@ -189,7 +189,7 @@ class WeeedBot(commands.Cog):
             if not snapshots:
                 entries.append((action, action, is_forward, is_forward))
             else:
-                if action.content.strip() or action.attachments:
+                if action.content.strip() or action.attachments or getattr(action, "stickers", ()):
                     entries.append((action, action, False, False))
                 entries.extend((action, snapshot, True, False) for snapshot in snapshots)
         guild_font = await self.config.guild(messages[0].guild).font()
@@ -205,7 +205,8 @@ class WeeedBot(commands.Cog):
             this_text = self._sanitize_channelnames(action.guild, this_text)
             image = media.images.get(index)
             content = source.content.strip()
-            spans = emoji_spans(content) if not source.attachments else []
+            attachments = source.attachments or getattr(source, "stickers", ())
+            spans = emoji_spans(content) if not attachments else []
             if len(spans) == 1 and spans[0].value == content:
                 span = spans[0]
                 if span.custom_id is not None:
@@ -226,6 +227,8 @@ class WeeedBot(commands.Cog):
                 this_text = f"{this_text}\n[spoiler image omitted]".strip()
             elif index in media.unavailable_images:
                 this_text = f"{this_text}\n[image unavailable]".strip()
+            if index in media.unavailable_stickers:
+                this_text = f"{this_text}\n[sticker unavailable: {media.unavailable_stickers[index]}]".strip()
             if index in video_spoilers:
                 this_text = f"{this_text}\n[spoiler video omitted]".strip()
             if panel and (
@@ -238,7 +241,7 @@ class WeeedBot(commands.Cog):
                 'id': action.author.id,
                 'layout': InlineText(
                     this_text, font, self.text_width, media.emojis, unicode_renderer,
-                    emoji_only_size(source.content, source.attachments),
+                    emoji_only_size(source.content, attachments),
                 ),
                 'image': image,
             })
