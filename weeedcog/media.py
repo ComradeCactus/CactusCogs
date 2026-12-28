@@ -17,6 +17,23 @@ MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_PIXELS = 16_000_000
 
 
+def is_video_only(message):
+    return (
+        not message.content.strip()
+        and bool(message.attachments)
+        and all(
+            (attachment.content_type or "").startswith("video/")
+            or (
+                attachment.content_type is None
+                and getattr(attachment, "filename", "").lower().endswith(
+                    (".mp4", ".mov", ".webm", ".m4v")
+                )
+            )
+            for attachment in message.attachments
+        )
+    )
+
+
 class MediaUnavailable(Exception):
     pass
 
@@ -127,7 +144,7 @@ async def load_media(messages):
                         session, url, MAX_EMOJI_BYTES if is_emoji else MAX_IMAGE_BYTES, budget
                     )
                     image = await asyncio.get_running_loop().run_in_executor(
-                        None, _decode_image, data, 16 if is_emoji else 64
+                        None, _decode_image, data, 32 if is_emoji else 96
                     )
                 except (MediaUnavailable, aiohttp.ClientError, asyncio.TimeoutError):
                     result.unavailable += 1

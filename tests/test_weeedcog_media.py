@@ -224,7 +224,7 @@ def test_load_media_streams_and_decodes_discord_assets(monkeypatch):
     result = asyncio.run(media.load_media([item]))
 
     assert result.unavailable == 0
-    assert result.emojis["123"].size == (16, 16)
+    assert result.emojis["123"].size == (32, 32)
     assert result.images[0].getpixel((0, 0)) == (0, 0, 255, 255)
     assert session.get.call_count == 2
     assert all(call.kwargs["allow_redirects"] is False for call in session.get.call_args_list)
@@ -292,9 +292,10 @@ def test_crowded_message_gets_image_continuation_and_spoiler_marker(monkeypatch)
     async def build():
         return await make_cog()._messages_to_comicdata(messages)
 
-    panels, unavailable = asyncio.run(build())
+    panels, unavailable, unicode_errors = asyncio.run(build())
 
     assert unavailable == 0
+    assert unicode_errors == []
     assert panels[0][0]["image"] is None
     assert panels[1][0]["image"] is thumbnail
     assert panels[1][0]["text"] == ""

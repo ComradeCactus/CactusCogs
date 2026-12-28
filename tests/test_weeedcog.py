@@ -54,6 +54,8 @@ def test_dimensions_match_pillow_9_for_bundled_fonts():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         for font_path in FONT_DIR.glob("*.ttf"):
+            if font_path.name == "NotoColorEmoji.ttf":
+                continue
             font = ImageFont.truetype(str(font_path), 15)
             for text in texts:
                 assert multiline_text_size(draw, text, font) == draw.multiline_textsize(

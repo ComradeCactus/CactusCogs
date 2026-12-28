@@ -8,8 +8,12 @@ from redbot.core import commands, Config, checks
 from redbot.core.data_manager import bundled_data_path
 from redbot.core.bot import Red
 from PIL import Image, ImageOps, ImageDraw, ImageFont
-from .media import load_media
-from .textwrapper import InlineText
+from .formatting import emoji_only_size, format_urls
+from .media import is_video_only, load_media
+from .textwrapper import InlineText, UnicodeEmojiRenderer
+
+
+EMOJI_FONT = "NotoColorEmoji.ttf"
 
 
 class WeeedBot(commands.Cog):
@@ -45,6 +49,11 @@ class WeeedBot(commands.Cog):
         return str(bundled_data_path(self))
 
     def _get_font(self, font):
+        if font == EMOJI_FONT:
+            raise commands.UserFeedbackCheckFailure(
+                "Noto Color Emoji is reserved for emoji. Set a different comic font with "
+                "`[p]weeed set font`."
+            )
         font_path = f"{self.datapath}/font/{font}"
         return ImageFont.truetype(font_path, size=15)
 
@@ -91,8 +100,10 @@ class WeeedBot(commands.Cog):
             current_font = await self.config.guild(ctx.guild).font()
             await ctx.send(f"font is currently `{current_font}` for this guild.")
         elif filename == "list":
-            files = listdir(f"{self.datapath}/font")
+            files = [name for name in listdir(f"{self.datapath}/font") if name != EMOJI_FONT]
             await ctx.send(f"fonts: {files}")
+        elif filename == EMOJI_FONT:
+            await ctx.send("Noto Color Emoji is reserved for emoji, not comic text.")
         else:
             files = listdir(f"{self.datapath}/font")
             if filename in files:
@@ -158,15 +169,17 @@ class WeeedBot(commands.Cog):
 
     async def _messages_to_comicdata(self, messages: List[discord.Message]):
         """Convert list of discord messages to comic data."""
-        media = await load_media(messages)
         comic = []
         panel = []
         if not messages:
-            return comic, media.unavailable
+            return comic, 0, []
         guild_font = await self.config.guild(messages[0].guild).font()
         font = self._get_font(guild_font)
+        media = await load_media(messages)
+        unicode_renderer = UnicodeEmojiRenderer(f"{self.datapath}/font/{EMOJI_FONT}")
         for index, action in enumerate(messages):
-            this_text = self._sanitize_usernames(action.guild, action.content)
+            this_text = "📹" if is_video_only(action) else format_urls(action.content)
+            this_text = self._sanitize_usernames(action.guild, this_text)
             this_text = self._sanitize_channelnames(action.guild, this_text)
             if index in media.spoilers:
                 this_text = f"{this_text}\n[spoiler image omitted]".strip()
@@ -180,7 +193,10 @@ class WeeedBot(commands.Cog):
             panel.append({
                 'text': this_text,
                 'id': action.author.id,
-                'layout': InlineText(this_text, font, self.text_width, media.emojis),
+                'layout': InlineText(
+                    this_text, font, self.text_width, media.emojis, unicode_renderer,
+                    emoji_only_size(action.content, action.attachments),
+                ),
                 'image': media.images.get(index),
             })
             if len(panel) == 2:
@@ -189,31 +205,48 @@ class WeeedBot(commands.Cog):
         if panel:
             comic.append(panel)
 
+        expanded = []
+        for panel in comic:
+            chunks = [entry['layout'].split(180) for entry in panel]
+            if all(len(parts) == 1 for parts in chunks):
+                expanded.append(panel)
+                continue
+            for entry, parts in zip(panel, chunks):
+                for index, part in enumerate(parts):
+                    expanded.append([{
+                        **entry,
+                        'layout': part,
+                        'image': entry['image'] if index == len(parts) - 1 else None,
+                    }])
+
         def fits(panel):
             images = [entry['image'] for entry in panel if entry['image'] is not None]
-            if not images:
+            if not images and all(entry['layout'].lines is None for entry in panel):
                 return True
             text_height = panel[0]['layout'].height
             if len(panel) == 2 and panel[1]['text']:
                 text_height += 10 + panel[1]['layout'].height
-            return 10 + text_height + 10 + max(image.height for image in images) + 8 + 48 <= 300
+            image_height = max((image.height for image in images), default=0)
+            return 10 + text_height + 10 + image_height + (8 if images else 0) + 48 <= 300
 
         fitted = []
-        for panel in comic:
+        for panel in expanded:
             if fits(panel):
                 fitted.append(panel)
                 continue
             for entry in panel:
                 if fits([entry]):
                     fitted.append([entry])
-                else:
+                elif entry['image'] is not None:
                     fitted.append([{**entry, 'image': None}])
                     fitted.append([{
                         **entry,
                         'text': '',
                         'layout': InlineText('', font, self.text_width, {}),
                     }])
-        return fitted, media.unavailable
+                else:
+                    fitted.append([entry])
+        return fitted, media.unavailable, sorted(unicode_renderer.errors)
 
     # Defines our main 'comic' command
     # Takes one int for comic length and another optional int to let us pick
@@ -293,7 +326,7 @@ class WeeedBot(commands.Cog):
         if not messages:
             await ctx.send("There are no messages to include in a comic.")
             return
-        comic, unavailable_media = await self._messages_to_comicdata(messages)
+        comic, unavailable_media, unicode_errors = await self._messages_to_comicdata(messages)
         # These have been the defaults since the dawn of time. Do we ever want
         # to make them configurable? That would require some other changes too.
         panel_width = 450
@@ -372,12 +405,13 @@ class WeeedBot(commands.Cog):
             if char_height < 150:
                 char_height = 150
             images = [entry['image'] for entry in comic[panel_count] if entry['image'] is not None]
-            if images:
+            if images or any(entry['layout'].lines is not None for entry in comic[panel_count]):
                 text_height = left_text_height
                 if right_entry and right_entry['text']:
                     text_height += text_buffer + right_text_height
                 available = panel_height - (text_buffer + text_height + text_buffer)
-                char_height = min(char_height, available - max(image.height for image in images) - 8)
+                image_height = max((image.height for image in images), default=0)
+                char_height = min(char_height, available - image_height - (8 if images else 0))
             char_width = 225-(text_buffer*2)
             # Here we make a copy of the image so we can scale per-panel
             # without worrying about destroying the char loaded into memory
@@ -442,3 +476,5 @@ class WeeedBot(commands.Cog):
                 f"{unavailable_media} media item(s) could not be displayed because they were "
                 "unavailable, unsupported, or exceeded the comic's limits."
             )
+        if unicode_errors:
+            await ctx.send("Some Unicode emoji could not be rendered: " + "; ".join(unicode_errors))
