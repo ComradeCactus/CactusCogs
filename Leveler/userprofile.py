@@ -1,12 +1,15 @@
 from redbot.core import Config
 import asyncio
 import discord
+from collections import defaultdict
+from math import isqrt
 
 
 class UserProfile:
 
     def __init__(self):
         self.data = Config.get_conf(self, identifier=1099710897114110101)
+        self._member_locks = defaultdict(asyncio.Lock)
         default_guild = {
             "wlchannels": [],
             "blchannels": [],
@@ -18,7 +21,12 @@ class UserProfile:
             "cooldown": 60.0,
             "whitelist": True,
             "blacklist": False,
-            "lvlup_announce": False
+            "lvlup_announce": False,
+            "voice_rate": {"xp": 4, "interval": 300},
+            "voice_wlchannels": [],
+            "voice_blchannels": [],
+            "voice_whitelist": False,
+            "voice_blacklist": False,
         }
         default_member = {
             "exp": 0,
@@ -35,13 +43,31 @@ class UserProfile:
         await self.data.guild(guild).defaultbg.set(bg)
 
     async def _give_exp(self, member, exp):
+        async with self._member_lock(member.guild.id, member.id):
+            previous_level = await self._get_level(member)
+            await self._give_exp_locked(member, exp)
+            return previous_level, await self._get_level(member)
+
+    async def _give_exp_if_registered(self, member, exp):
+        async with self._member_lock(member.guild.id, member.id):
+            if not await self._is_registered(member):
+                return None
+            previous_level = await self._get_level(member)
+            await self._give_exp_locked(member, exp)
+            return previous_level, await self._get_level(member)
+
+    async def _give_exp_locked(self, member, exp):
         current = await self.data.member(member).exp()
         await self.data.member(member).exp.set(current + exp)
         await self._check_exp(member)
 
     async def _set_exp(self, member, exp):
-        await self.data.member(member).exp.set(exp)
-        await self._check_exp(member)
+        async with self._member_lock(member.guild.id, member.id):
+            await self.data.member(member).exp.set(exp)
+            await self._check_exp(member)
+
+    def _member_lock(self, guild_id, member_id):
+        return self._member_locks[(guild_id, member_id)]
 
     async def _set_level(self, member, level):
         await self.data.member(member).level.set(level)
@@ -51,12 +77,13 @@ class UserProfile:
             return member.id in db
 
     async def _register_user(self, member):
-        data = await self.data.guild(member.guild).database()
-        if data is None:
-            await self.data.guild(member.guild).database.set([])
-        async with self.data.guild(member.guild).database() as db:
-            db.append(member.id)
-        await self.data.member(member).exp.set(0)
+        async with self._member_lock(member.guild.id, member.id):
+            async with self.data.guild(member.guild).database() as db:
+                if member.id in db:
+                    return False
+                db.append(member.id)
+            await self.data.member(member).exp.set(0)
+            return True
 
     async def _set_user_lastmessage(self, member, lastmessage:float):
         await self.data.member(member).lastmessage.set(lastmessage)
@@ -78,11 +105,9 @@ class UserProfile:
         lvlup = 5*((lvl-1)**2)+(50*(lvl-1)) +100
         xp = await self.data.member(member).exp()
         if xp >= lvlup:
-            await self.data.member(member).level.set(lvl+1)
-            lvl += 1
-            lvlup = 5*((lvl-1)**2)+(50*(lvl-1)) +100
-            if xp >= lvlup:
-                await self._check_exp(member)
+            # Invert the cumulative threshold 5 * lvl**2 + 40 * lvl + 55.
+            lvl = (isqrt(20 * xp + 500) - 40) // 10 + 1
+            await self.data.member(member).level.set(lvl)
         elif xp < lvlup and lvl > 1:
             await self._downgrade_level(member)
 

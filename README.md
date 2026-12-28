@@ -10,6 +10,7 @@ there's also ai slop in here now because it's 2026 and you can't get away from i
 
 | Cog | Function |
 | --- | --- |
+| `Leveler` | Tracks message and voice XP, levels, roles, and profiles. See [Leveler setup](Leveler/README.md). |
 | `anonymouspoll` | Runs anonymous button polls; voters' choices are stored only while each poll is open. |
 | `hockeyschedule` | Updates a configured channel topic with the next game for a selected NHL team. |
 | `imageresponder` | Responds to configured triggers with a random image. |

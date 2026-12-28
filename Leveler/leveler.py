@@ -9,16 +9,21 @@ import asyncio
 import datetime
 from .userprofile import UserProfile
 from PIL import Image, ImageDraw, ImageFont
-from math import floor, ceil
+from math import floor, ceil, isfinite
 import os
 import aiohttp
 from redbot.core.i18n import Translator, cog_i18n
 from io import BytesIO
 import functools
 import textwrap
+import logging
+from collections import defaultdict
+
+from .voice import VoiceInterval
 
 
 _ = Translator("Leveler", __file__)
+log = logging.getLogger("red.cactuscogs.leveler")
 
 
 @cog_i18n(_)
@@ -32,6 +37,16 @@ class Leveler(commands.Cog):
         self.restart = True
         self.defaultrole = _("New")
         self._session = aiohttp.ClientSession()
+        self._voice_sessions = {}
+        self._voice_members = {}
+        self._voice_lock = asyncio.Lock()
+        self._voice_wakeup = asyncio.Event()
+        self._voice_connected = False
+        self._offline_shards = set()
+        self._returning_members = defaultdict(int)
+        self._voice_task = self.bot.loop.create_task(self._voice_loop())
+        self._voice_task.add_done_callback(self._voice_task_done)
+        self._last_reset_date = None
 
     __version__ = "1.0.0"
     __author__ = "Malarne#1418"
@@ -58,6 +73,13 @@ class Leveler(commands.Cog):
         self.bot.remove_listener(self.listener)
         asyncio.get_event_loop().create_task(self._session.close())
         self.loop.cancel()
+        self._voice_task.cancel()
+
+    @staticmethod
+    def _voice_task_done(task):
+        if not task.cancelled() and task.exception() is not None:
+            error = task.exception()
+            log.error("Voice XP tracking stopped", exc_info=(type(error), error, error.__traceback__))
 
     async def start(self):
         await self.bot.wait_until_ready()
@@ -73,23 +95,241 @@ class Leveler(commands.Cog):
                         else:
                             await self.profiles.data.member(member).today.set(0)
                 self.restart = True
-            if datetime.datetime.now().strftime("%H:%M") in [
+            now = datetime.datetime.now()
+            if now.strftime("%H:%M") in [
                 "05:00",
                 "05:01",
                 "05:02",
                 "05:03",
                 "05:04",
                 "05:05",
-            ]:
+            ] and self._last_reset_date != now.date():
                 self.restart = False
+                self._last_reset_date = now.date()
             await asyncio.sleep(30)
 
     async def _reset_member(self, guild, memberid):
-        try:
+        async with self.profiles._member_lock(guild.id, memberid):
+            if guild.get_member(memberid) is not None:
+                return
+            try:
+                await guild.fetch_member(memberid)
+            except discord.NotFound:
+                pass
+            except discord.HTTPException:
+                log.exception("Could not verify membership for %s in %s", memberid, guild.id)
+                return
+            else:
+                return
+            key = (guild.id, memberid)
+            member_data = self.profiles.data.member_from_ids(guild.id, memberid)
+            saved_data = await member_data.all()
+            if guild.get_member(memberid) is not None or self._returning_members.get(key, 0):
+                return
             base = self.profiles.data._get_base_group(self.profiles.data.MEMBER)
             await base.clear_raw(str(guild.id), memberid)
-        except:
-            pass
+            async with self.profiles.data.guild(guild).database() as db:
+                was_registered = memberid in db
+                while memberid in db:
+                    db.remove(memberid)
+            if guild.get_member(memberid) is not None or self._returning_members.get(key, 0):
+                await member_data.set(saved_data)
+                if was_registered:
+                    async with self.profiles.data.guild(guild).database() as db:
+                        if memberid not in db:
+                            db.append(memberid)
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member):
+        key = (member.guild.id, member.id)
+        self._returning_members[key] += 1
+        try:
+            async with self.profiles._member_lock(*key):
+                if not await self.profiles._is_registered(member):
+                    return
+                level = await self.profiles._get_level(member)
+                await self._grant_level_roles(member, 0, level)
+        finally:
+            self._returning_members[key] -= 1
+            if not self._returning_members[key]:
+                del self._returning_members[key]
+
+    async def _grant_level_roles(self, member, minimum, maximum):
+        configured = await self.profiles._get_guild_roles(member.guild)
+        missing = []
+        for required_level, role_id in configured.items():
+            if not minimum <= int(required_level) <= maximum:
+                continue
+            role = member.guild.get_role(role_id)
+            if role is None:
+                log.warning("Configured role %s no longer exists in %s", role_id, member.guild.id)
+            elif role not in member.roles and role not in missing:
+                missing.append(role)
+        if missing:
+            try:
+                await member.add_roles(*missing, reason="Grant earned Leveler roles")
+            except discord.HTTPException:
+                log.exception("Could not grant Leveler roles for %s in %s", member.id, member.guild.id)
+
+    @staticmethod
+    def _voice_muted(state):
+        return state.self_mute or state.self_deaf or state.mute or state.deaf
+
+    def _advance_voice(self, now):
+        awards = []
+        for session in self._voice_sessions.values():
+            awards.extend((session.member, xp) for xp in session.advance(now))
+        return awards
+
+    async def _sync_voice_channel(self, channel, now):
+        guild = channel.guild
+        settings = await self.profiles.data.guild(guild).all()
+        humans = self._voice_members.get((guild.id, channel.id), {})
+        allowed = (
+            (not settings["voice_whitelist"] or channel.id in settings["voice_wlchannels"])
+            and (not settings["voice_blacklist"] or channel.id not in settings["voice_blchannels"])
+        )
+        eligible = humans if allowed and len(humans) >= 2 else {}
+        for key, session in list(self._voice_sessions.items()):
+            if key[0] == guild.id and session.channel_id == channel.id and key[1] not in eligible:
+                del self._voice_sessions[key]
+        for member, muted in eligible.values():
+            key = (guild.id, member.id)
+            session = self._voice_sessions.get(key)
+            if session is None:
+                if not await self.profiles._is_registered(member):
+                    if not settings["autoregister"]:
+                        continue
+                    await self.profiles._register_user(member)
+                session = VoiceInterval(
+                    member, channel.id, now, settings["voice_rate"]["interval"],
+                    settings["voice_rate"]["xp"], muted
+                )
+                self._voice_sessions[key] = session
+            else:
+                session.member = member
+                session.muted = muted
+                session.next_interval = settings["voice_rate"]["interval"]
+                session.next_xp = settings["voice_rate"]["xp"]
+
+    async def _award_voice(self, awards):
+        for member, xp in awards:
+            levels = await self.profiles._give_exp_if_registered(member, xp)
+            if levels is not None:
+                old, new = levels
+                await self._grant_level_roles(member, min(old + 1, new), new)
+
+    async def _refresh_voice_channels(self, channels, rebuild=False):
+        async with self._voice_lock:
+            if not self._voice_connected:
+                return
+            now = self.bot.loop.time()
+            awards = self._advance_voice(now)
+            channels = [
+                channel for channel in channels
+                if isinstance(channel, discord.VoiceChannel)
+                and channel.guild.shard_id not in self._offline_shards
+            ]
+            if rebuild:
+                for channel in channels:
+                    humans = {}
+                    for member in channel.members:
+                        state = member.voice
+                        if not member.bot and state and state.channel == channel:
+                            humans[member.id] = (member, self._voice_muted(state))
+                    self._voice_members[(channel.guild.id, channel.id)] = humans
+            for channel in channels:
+                await self._sync_voice_channel(channel, now)
+            self._voice_wakeup.set()
+        await self._award_voice(awards)
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        if member.bot:
+            return
+        channels = {channel.id: channel for channel in (before.channel, after.channel) if channel}
+        async with self._voice_lock:
+            if not self._voice_connected or member.guild.shard_id in self._offline_shards:
+                return
+            now = self.bot.loop.time()
+            awards = self._advance_voice(now)
+            if before.channel and before.channel != after.channel:
+                old_key = (member.guild.id, before.channel.id)
+                self._voice_members.get(old_key, {}).pop(member.id, None)
+            if isinstance(after.channel, discord.VoiceChannel):
+                new_key = (member.guild.id, after.channel.id)
+                self._voice_members.setdefault(new_key, {})[member.id] = (
+                    member, self._voice_muted(after)
+                )
+            for channel in channels.values():
+                if isinstance(channel, discord.VoiceChannel):
+                    await self._sync_voice_channel(channel, now)
+            self._voice_wakeup.set()
+        await self._award_voice(awards)
+
+    @commands.Cog.listener()
+    async def on_shard_disconnect(self, shard_id):
+        async with self._voice_lock:
+            now = self.bot.loop.time()
+            awards = self._advance_voice(now)
+            self._offline_shards.add(shard_id)
+            for key, session in list(self._voice_sessions.items()):
+                if session.member.guild.shard_id == shard_id:
+                    del self._voice_sessions[key]
+            guild_ids = {guild.id for guild in self.bot.guilds if guild.shard_id == shard_id}
+            for key in list(self._voice_members):
+                if key[0] in guild_ids:
+                    del self._voice_members[key]
+            self._voice_wakeup.set()
+        await self._award_voice(awards)
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        await self._resume_voice()
+
+    @commands.Cog.listener()
+    async def on_shard_resumed(self, shard_id):
+        await self._resume_voice_shard(shard_id)
+
+    @commands.Cog.listener()
+    async def on_shard_ready(self, shard_id):
+        await self._resume_voice_shard(shard_id)
+
+    async def _resume_voice_shard(self, shard_id):
+        async with self._voice_lock:
+            self._offline_shards.discard(shard_id)
+            connected = self._voice_connected
+        if connected:
+            channels = [
+                channel for guild in self.bot.guilds if guild.shard_id == shard_id
+                for channel in guild.voice_channels
+            ]
+            await self._refresh_voice_channels(channels, rebuild=True)
+
+    async def _resume_voice(self):
+        async with self._voice_lock:
+            self._voice_connected = True
+        channels = [channel for guild in self.bot.guilds for channel in guild.voice_channels]
+        await self._refresh_voice_channels(channels, rebuild=True)
+
+    async def _voice_loop(self):
+        await self.bot.wait_until_ready()
+        await self._resume_voice()
+        while True:
+            async with self._voice_lock:
+                now = self.bot.loop.time()
+                awards = self._advance_voice(now)
+                deadline = min((session.deadline for session in self._voice_sessions.values()), default=None)
+                self._voice_wakeup.clear()
+            await self._award_voice(awards)
+            if deadline is None:
+                await self._voice_wakeup.wait()
+            else:
+                delay = max(0, deadline - self.bot.loop.time())
+                try:
+                    await asyncio.wait_for(self._voice_wakeup.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
 
     @commands.command(hidden=True)
     @checks.is_owner()
@@ -325,11 +565,9 @@ class Leveler(commands.Cog):
                 xp = 1
             elif mots > 10:
                 xp = 2
-            oldlvl = await self.profiles._get_level(message.author)
             await self.profiles._today_addone(message.author)
-            await self.profiles._give_exp(message.author, xp)
+            oldlvl, lvl = await self.profiles._give_exp(message.author, xp)
             await self.profiles._set_user_lastmessage(message.author, timenow)
-            lvl = await self.profiles._get_level(message.author)
             if (
                 lvl == oldlvl + 1
                 and await self.profiles.data.guild(message.guild).lvlup_announce()
@@ -337,7 +575,6 @@ class Leveler(commands.Cog):
                 await message.channel.send(
                     _("{} is now level {} !".format(message.author.mention, lvl))
                 )
-            await self.profiles._check_exp(message.author)
             await self.profiles._check_role_member(message.author)
 
     @commands.command()
@@ -348,7 +585,12 @@ class Leveler(commands.Cog):
             await ctx.send(_("You are already registered !"))
             return
         else:
-            await self.profiles._register_user(ctx.author)
+            registered = await self.profiles._register_user(ctx.author)
+            if not registered:
+                await ctx.send(_("You are already registered !"))
+                return
+            if ctx.author.voice and ctx.author.voice.channel:
+                await self._refresh_voice_channels([ctx.author.voice.channel])
             await ctx.send(_("You have been successfully registered !"))
             return
 
@@ -361,9 +603,7 @@ class Leveler(commands.Cog):
         for i in range(len(ld)):
             cur = ld[i]
             user = ctx.guild.get_member(cur["id"])
-            if user is None:
-                await self._reset_member(ctx.guild, cur["id"])
-            else:
+            if user is not None:
                 txt = (
                     _("Level:")
                     + " {} | {} XP | {} ".format(cur["lvl"], cur["xp"], cur["today"])
@@ -406,6 +646,114 @@ class Leveler(commands.Cog):
     async def roles(self, ctx):
         """Configuration of roles obtainable from experience."""
         pass
+
+    @levelerset.group()
+    @checks.mod_or_permissions(manage_messages=True)
+    @commands.guild_only()
+    async def voice(self, ctx):
+        """Configure voice XP and voice-channel filters."""
+        pass
+
+    @voice.command()
+    @checks.mod_or_permissions(manage_messages=True)
+    @commands.guild_only()
+    async def rate(self, ctx, xp: int, minutes: float):
+        """Set the XP and duration in minutes for a voice interval."""
+        seconds = minutes * 60
+        if xp <= 0 or not isfinite(seconds) or seconds < 1:
+            await ctx.send(_("XP must be positive and the interval must be at least one second."))
+            return
+        await self.profiles.data.guild(ctx.guild).voice_rate.set({"xp": xp, "interval": seconds})
+        await self._refresh_voice_channels(ctx.guild.voice_channels)
+        await ctx.send(_("Voice XP is now {xp} per {minutes} minutes.").format(xp=xp, minutes=minutes))
+
+    @voice.group(name="whitelist")
+    @checks.mod_or_permissions(manage_messages=True)
+    @commands.guild_only()
+    async def voice_whitelist(self, ctx):
+        """Configure the voice-channel whitelist."""
+        pass
+
+    @voice.group(name="blacklist")
+    @checks.mod_or_permissions(manage_messages=True)
+    @commands.guild_only()
+    async def voice_blacklist(self, ctx):
+        """Configure the voice-channel blacklist."""
+        pass
+
+    async def _voice_filter(self, ctx, kind, action, channel=None):
+        guild_data = self.profiles.data.guild(ctx.guild)
+        label = _("whitelist") if kind == "whitelist" else _("blacklist")
+        enabled = getattr(guild_data, "voice_" + kind)
+        channels = getattr(guild_data, "voice_" + ("wlchannels" if kind == "whitelist" else "blchannels"))
+        if action == "toggle":
+            value = not await enabled()
+            await enabled.set(value)
+            await ctx.send(_("Voice {kind} is {state}.").format(
+                kind=label, state=_("enabled") if value else _("disabled")
+            ))
+        elif action == "show":
+            ids = await channels()
+            mentions = [ctx.guild.get_channel(channel_id) for channel_id in ids]
+            names = [item.mention if item else str(channel_id) for item, channel_id in zip(mentions, ids)]
+            await ctx.send(_("Voice {kind}: {channels}").format(
+                kind=label, channels=", ".join(names) if names else _("No channels configured")
+            ))
+            return
+        else:
+            async with channels() as ids:
+                if action == "add":
+                    if channel.id in ids:
+                        await ctx.send(_("That voice channel is already in the list."))
+                        return
+                    ids.append(channel.id)
+                else:
+                    if channel.id not in ids:
+                        await ctx.send(_("That voice channel is not in the list."))
+                        return
+                    ids.remove(channel.id)
+            await ctx.send(_("Voice channel list updated."))
+        await self._refresh_voice_channels(ctx.guild.voice_channels)
+
+    @voice_whitelist.command(name="add")
+    async def voice_whitelist_add(self, ctx, channel: discord.VoiceChannel):
+        """Add a voice channel to the whitelist."""
+        await self._voice_filter(ctx, "whitelist", "add", channel)
+
+    @voice_whitelist.command(name="remove")
+    async def voice_whitelist_remove(self, ctx, channel: discord.VoiceChannel):
+        """Remove a voice channel from the whitelist."""
+        await self._voice_filter(ctx, "whitelist", "remove", channel)
+
+    @voice_whitelist.command(name="toggle")
+    async def voice_whitelist_toggle(self, ctx):
+        """Enable or disable the voice whitelist."""
+        await self._voice_filter(ctx, "whitelist", "toggle")
+
+    @voice_whitelist.command(name="show")
+    async def voice_whitelist_show(self, ctx):
+        """Show voice-whitelisted channels."""
+        await self._voice_filter(ctx, "whitelist", "show")
+
+    @voice_blacklist.command(name="add")
+    async def voice_blacklist_add(self, ctx, channel: discord.VoiceChannel):
+        """Add a voice channel to the blacklist."""
+        await self._voice_filter(ctx, "blacklist", "add", channel)
+
+    @voice_blacklist.command(name="remove")
+    async def voice_blacklist_remove(self, ctx, channel: discord.VoiceChannel):
+        """Remove a voice channel from the blacklist."""
+        await self._voice_filter(ctx, "blacklist", "remove", channel)
+
+    @voice_blacklist.command(name="toggle")
+    async def voice_blacklist_toggle(self, ctx):
+        """Enable or disable the voice blacklist."""
+        await self._voice_filter(ctx, "blacklist", "toggle")
+
+    @voice_blacklist.command(name="show")
+    async def voice_blacklist_show(self, ctx):
+        """Show voice-blacklisted channels."""
+        await self._voice_filter(ctx, "blacklist", "show")
 
     @commands.group()
     @commands.guild_only()
@@ -589,6 +937,7 @@ class Leveler(commands.Cog):
         else:
             await self.profiles._set_auto_register(ctx.guild, True)
             await ctx.send(_("Auto register turned on"))
+            await self._refresh_voice_channels(ctx.guild.voice_channels)
 
     @levelerset.command()
     @commands.guild_only()

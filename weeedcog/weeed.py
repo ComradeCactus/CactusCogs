@@ -8,7 +8,8 @@ from redbot.core import commands, Config, checks
 from redbot.core.data_manager import bundled_data_path
 from redbot.core.bot import Red
 from PIL import Image, ImageOps, ImageDraw, ImageFont
-from .textwrapper import TextWrapper, multiline_text_size
+from .media import load_media
+from .textwrapper import InlineText
 
 
 class WeeedBot(commands.Cog):
@@ -136,10 +137,6 @@ class WeeedBot(commands.Cog):
             new_text = await self.config.guild(ctx.guild).comic_text()
             await ctx.send(f"comic_text is now set to {new_text}")
 
-    async def _get_rendered_text(self, text, font, width):
-        wrapper = TextWrapper(text, font, width)
-        return wrapper.wrapped_text()
-
     @staticmethod
     def _sanitize_usernames(guild, text):
         regex = re.compile(r"(?:<@!?)([0-9]+)(?:>)")
@@ -159,69 +156,64 @@ class WeeedBot(commands.Cog):
                     )
         return result
 
-    @staticmethod
-    def _sanitize_emojinames(text):
-        regex = re.compile(r"(?:<a?)(\:[0-9a-zA-Z]+\:)(?:[0-9]+>)")
-        result = re.sub(
-                    regex,
-                    lambda m: m.group(1),
-                    text
-                    )
-        return result
-
-    # This takes a list of discord messages and converts them to a dict that we
-    # can easily use to generate the comic.
     async def _messages_to_comicdata(self, messages: List[discord.Message]):
         """Convert list of discord messages to comic data."""
+        media = await load_media(messages)
         comic = []
         panel = []
-        # Using enumerate so we can carry an index for lookahead, lookbehind
+        if not messages:
+            return comic, media.unavailable
+        guild_font = await self.config.guild(messages[0].guild).font()
+        font = self._get_font(guild_font)
         for index, action in enumerate(messages):
-            # The very first message always goes in the same spot
-            # TODO: sanitize these messages as we go, replacing user snowflakes
-            # with user names, emoji snowflakes with :emojiname:, etc. etc.
-            prev_text = self._sanitize_usernames(action.guild, messages[index-1].content)
-            prev_text = self._sanitize_channelnames(action.guild, prev_text)
-            prev_text = self._sanitize_emojinames(prev_text)
             this_text = self._sanitize_usernames(action.guild, action.content)
             this_text = self._sanitize_channelnames(action.guild, this_text)
-            this_text = self._sanitize_emojinames(this_text)
-            # TODO: build a frankenfont that has all codepoints that Comic Sans
-            # doesn't cover replaced with Noto Emoji font glyphs for better
-            # rendering of unicode emojis
-            if len(panel) == 1:  # We're looking at the "right" side
-                guild_font = await self.config.guild(action.guild).font()
-                font = self._get_font(guild_font)
-                prev_text_rendered = await self._get_rendered_text(prev_text, font, self.text_width)
-                # Blank panel if last author and this one are the same
-                # Blank panel if last message height is over 3 lines tall
-                if action.author == messages[index-1].author or len(prev_text_rendered.split('\n')) > 3:
-                    # So in this case we want to only have one action
-                    # in the panel instead of two because of either
-                    # a monologue or a big text block
-                    # We probably want to change 'char' to the user's ID
-                    # when we switch to not pulling char image names
-                    panel.append({'char': None, 'text': None})
-                    comic.append(panel)
-                    panel = []
-                    panel.append({
-                        'text': this_text,
-                        'id': action.author.id
-                        })
-                    continue
+            if index in media.spoilers:
+                this_text = f"{this_text}\n[spoiler image omitted]".strip()
+            elif index in media.unavailable_images:
+                this_text = f"{this_text}\n[image unavailable]".strip()
+            if panel and (
+                action.author == messages[index-1].author or panel[0]['layout'].line_count > 3
+            ):
+                comic.append(panel)
+                panel = []
             panel.append({
                 'text': this_text,
-                'id': action.author.id
-                })
+                'id': action.author.id,
+                'layout': InlineText(this_text, font, self.text_width, media.emojis),
+                'image': media.images.get(index),
+            })
             if len(panel) == 2:
                 comic.append(panel)
                 panel = []
-        # Now we check for any stragglers and append them.
-        if len(panel) > 0:
+        if panel:
             comic.append(panel)
-        # Our data is now ready. Time to build an image!
-        print(f"[WEEEDCOG] Comic data generated! Data follows:\n{comic}")
-        return comic
+
+        def fits(panel):
+            images = [entry['image'] for entry in panel if entry['image'] is not None]
+            if not images:
+                return True
+            text_height = panel[0]['layout'].height
+            if len(panel) == 2 and panel[1]['text']:
+                text_height += 10 + panel[1]['layout'].height
+            return 10 + text_height + 10 + max(image.height for image in images) + 8 + 48 <= 300
+
+        fitted = []
+        for panel in comic:
+            if fits(panel):
+                fitted.append(panel)
+                continue
+            for entry in panel:
+                if fits([entry]):
+                    fitted.append([entry])
+                else:
+                    fitted.append([{**entry, 'image': None}])
+                    fitted.append([{
+                        **entry,
+                        'text': '',
+                        'layout': InlineText('', font, self.text_width, {}),
+                    }])
+        return fitted, media.unavailable
 
     # Defines our main 'comic' command
     # Takes one int for comic length and another optional int to let us pick
@@ -298,7 +290,10 @@ class WeeedBot(commands.Cog):
         if message_id:
             messages.append(anchor_msg)
 
-        comic = await self._messages_to_comicdata(messages)
+        if not messages:
+            await ctx.send("There are no messages to include in a comic.")
+            return
+        comic, unavailable_media = await self._messages_to_comicdata(messages)
         # These have been the defaults since the dawn of time. Do we ever want
         # to make them configurable? That would require some other changes too.
         panel_width = 450
@@ -349,31 +344,25 @@ class WeeedBot(commands.Cog):
             # We start by wrapping the text using our helper class
             # TextWrapper, just to be clear, calculates the length of rendered
             # text and wraps any words that would be wider than a given width
-            guild_font = await self.config.guild(ctx.guild).font()
-            font = self._get_font(guild_font)
-            left_text = await self._get_rendered_text(
-                                    comic[panel_count][0]['text'],
-                                    font,
-                                    self.text_width
-                                    )
+            left_entry = comic[panel_count][0]
+            left_text = left_entry['layout']
             # Now we find out how tall the left side text is so we can scale
             # the chars properly beneath it.
-            (_, left_text_height) = multiline_text_size(draw, left_text, font)
+            left_text_height = left_text.height
             # We also need to calculate the right side text height because we
             # have the two chars scaled to be as tall as the space left beneath
             # both of the rendered text blocks
             # Here we check if there's going to be right side text at all
-            if len(comic[panel_count]) == 1 or not comic[panel_count][1]['text']:
+            right_entry = comic[panel_count][1] if len(comic[panel_count]) == 2 else None
+            if not right_entry or not (right_entry['text'] or right_entry['image'] is not None):
                 right_text_height = 0
+                right_entry = None
             else:
-                right_text = await self._get_rendered_text(
-                    comic[panel_count][1]['text'],
-                    font,
-                    self.text_width
-                    )
+                right_text = right_entry['layout']
                 # left side buffer is rendered text width + text_buffer and find
                 # the difference between that and panel_width
-                (right_text_width, right_text_height) = multiline_text_size(draw, right_text, font)
+                right_text_width = right_text.width
+                right_text_height = right_text.height if right_entry['text'] else 0
             # Left side character time
             # We want to thumbnail the character to fit between the bottom of
             # the left text and the bottom of the panel, taking into account
@@ -382,12 +371,24 @@ class WeeedBot(commands.Cog):
             char_height = panel_height-left_bottom_edge-(text_buffer*2)-right_text_height
             if char_height < 150:
                 char_height = 150
+            images = [entry['image'] for entry in comic[panel_count] if entry['image'] is not None]
+            if images:
+                text_height = left_text_height
+                if right_entry and right_entry['text']:
+                    text_height += text_buffer + right_text_height
+                available = panel_height - (text_buffer + text_height + text_buffer)
+                char_height = min(char_height, available - max(image.height for image in images) - 8)
             char_width = 225-(text_buffer*2)
             # Here we make a copy of the image so we can scale per-panel
             # without worrying about destroying the char loaded into memory
-            thumb = char_img_map[comic[panel_count][0]['id']].copy()
+            thumb = char_img_map[left_entry['id']].copy()
             thumb.thumbnail((char_width, char_height))
-            canvas.paste(thumb, (text_buffer, (panel_height*(panel_count+1))-thumb.height), mask=thumb)
+            char_top = bottom_edge - thumb.height
+            canvas.paste(thumb, (text_buffer, char_top), mask=thumb)
+            if left_entry['image'] is not None:
+                image = left_entry['image']
+                image_x = max(text_buffer, text_buffer + (thumb.width - image.width) // 2)
+                canvas.paste(image, (image_x, char_top - image.height - 8), image)
             # Now we draw the left side text, easy
             # left side buffer
             left_buffer = text_buffer
@@ -395,11 +396,11 @@ class WeeedBot(commands.Cog):
             top_buffer = text_buffer+(panel_height*panel_count)
             # TODO: make this font pull from config instead of defaulting to
             # our font object. Maybe make the text color configurable too?
-            draw.multiline_text((left_buffer, top_buffer), left_text, font=font, fill="white")
+            left_text.render(canvas, draw, (left_buffer, top_buffer))
 
             # Non-DRY code here, checking again if there's a right side of
             # this panel
-            if len(comic[panel_count]) == 1 or not comic[panel_count][1]['text']:
+            if not right_entry:
                 continue
 
             # And then we need to draw the right size text, giving it a top
@@ -408,12 +409,18 @@ class WeeedBot(commands.Cog):
             # top side buffer should be the same, but add previous text height and text_buffer and an extra 20
             top_buffer = top_buffer+left_text_height+text_buffer
             # Time for right side char
-            thumb = char_img_map[comic[panel_count][1]['id']].copy()
+            thumb = char_img_map[right_entry['id']].copy()
             thumb.thumbnail((char_width, char_height))
             thumb = ImageOps.mirror(thumb)
             left_char_buffer = panel_width-(text_buffer+thumb.width)
-            canvas.paste(thumb, (left_char_buffer, (panel_height*(panel_count+1))-thumb.height), mask=thumb)
-            draw.multiline_text((left_buffer, top_buffer), right_text, font=font, fill="white")
+            char_top = bottom_edge - thumb.height
+            canvas.paste(thumb, (left_char_buffer, char_top), mask=thumb)
+            if right_entry['image'] is not None:
+                image = right_entry['image']
+                image_x = min(panel_width - text_buffer - image.width,
+                              left_char_buffer + (thumb.width - image.width) // 2)
+                canvas.paste(image, (image_x, char_top - image.height - 8), image)
+            right_text.render(canvas, draw, (left_buffer, top_buffer))
             # Now we need to draw a line to separate panels
             # TODO: don't draw this line on the last panel
             draw.line([(0, bottom_edge-1), (panel_width, bottom_edge-1)], width=4, fill="black")
@@ -429,4 +436,9 @@ class WeeedBot(commands.Cog):
                 canvas_bytes,
                 filename="comic.png"
                 )
+            )
+        if unavailable_media:
+            await ctx.send(
+                f"{unavailable_media} media item(s) could not be displayed because they were "
+                "unavailable, unsupported, or exceeded the comic's limits."
             )

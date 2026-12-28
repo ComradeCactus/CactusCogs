@@ -68,9 +68,9 @@ def test_comic_renders_with_both_text_blocks(monkeypatch):
     guild = SimpleNamespace()
     authors = [SimpleNamespace(id=1), SimpleNamespace(id=2)]
     messages = [
-        SimpleNamespace(guild=guild, author=authors[0], content="Hello jgyp\nsecond line"),
-        SimpleNamespace(guild=guild, author=authors[1], content="Right-side text!"),
-        SimpleNamespace(guild=guild, author=authors[1], content="Another message."),
+        SimpleNamespace(guild=guild, author=authors[0], content="Hello jgyp\nsecond line", attachments=[]),
+        SimpleNamespace(guild=guild, author=authors[1], content="Right-side text!", attachments=[]),
+        SimpleNamespace(guild=guild, author=authors[1], content="Another message.", attachments=[]),
     ]
 
     async def render():
@@ -106,7 +106,7 @@ def test_comic_renders_with_both_text_blocks(monkeypatch):
         with monkeypatch.context() as legacy, warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             legacy.setattr(
-                weeed, "multiline_text_size",
+                textwrapper, "multiline_text_size",
                 lambda draw, text, font: draw.multiline_textsize(text, font=font),
             )
             legacy.setattr(

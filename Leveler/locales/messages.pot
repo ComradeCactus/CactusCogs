@@ -336,3 +336,99 @@ msgstr ""
 #: Leveler/leveler.py:655
 msgid "disabled"
 msgstr ""
+
+#: Leveler/leveler.py:654
+#, docstring
+msgid "Configure voice XP and voice-channel filters."
+msgstr ""
+
+#: Leveler/leveler.py:661
+#, docstring
+msgid "Set the XP and duration in minutes for a voice interval."
+msgstr ""
+
+#: Leveler/leveler.py:664
+msgid "XP must be positive and the interval must be at least one second."
+msgstr ""
+
+#: Leveler/leveler.py:668
+msgid "Voice XP is now {xp} per {minutes} minutes."
+msgstr ""
+
+#: Leveler/leveler.py:674
+#, docstring
+msgid "Configure the voice-channel whitelist."
+msgstr ""
+
+#: Leveler/leveler.py:681
+#, docstring
+msgid "Configure the voice-channel blacklist."
+msgstr ""
+
+#: Leveler/leveler.py:692
+msgid "Voice {kind} is {state}."
+msgstr ""
+
+#: Leveler/leveler.py:699
+msgid "Voice {kind}: {channels}"
+msgstr ""
+
+#: Leveler/leveler.py:707
+msgid "That voice channel is already in the list."
+msgstr ""
+
+#: Leveler/leveler.py:712
+msgid "That voice channel is not in the list."
+msgstr ""
+
+#: Leveler/leveler.py:715
+msgid "Voice channel list updated."
+msgstr ""
+
+#: Leveler/leveler.py:686
+msgid "whitelist"
+msgstr ""
+
+#: Leveler/leveler.py:686
+msgid "blacklist"
+msgstr ""
+
+#: Leveler/leveler.py:720
+#, docstring
+msgid "Add a voice channel to the whitelist."
+msgstr ""
+
+#: Leveler/leveler.py:725
+#, docstring
+msgid "Remove a voice channel from the whitelist."
+msgstr ""
+
+#: Leveler/leveler.py:730
+#, docstring
+msgid "Enable or disable the voice whitelist."
+msgstr ""
+
+#: Leveler/leveler.py:735
+#, docstring
+msgid "Show voice-whitelisted channels."
+msgstr ""
+
+#: Leveler/leveler.py:740
+#, docstring
+msgid "Add a voice channel to the blacklist."
+msgstr ""
+
+#: Leveler/leveler.py:745
+#, docstring
+msgid "Remove a voice channel from the blacklist."
+msgstr ""
+
+#: Leveler/leveler.py:750
+#, docstring
+msgid "Enable or disable the voice blacklist."
+msgstr ""
+
+#: Leveler/leveler.py:755
+#, docstring
+msgid "Show voice-blacklisted channels."
+msgstr ""

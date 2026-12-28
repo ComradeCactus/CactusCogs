@@ -1,0 +1,327 @@
+import asyncio
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from PIL import Image, ImageDraw, ImageFont
+
+import weeedcog.media as media
+import weeedcog.weeed as weeed
+from weeedcog.media import ComicMedia, MediaUnavailable
+from weeedcog.textwrapper import InlineText, text_width
+from weeedcog.weeed import WeeedBot
+
+
+FONT = Path(__file__).resolve().parents[1] / "weeedcog/data/font/ComicBD.ttf"
+
+
+def image_bytes(color="red", format="PNG"):
+    output = BytesIO()
+    Image.new("RGB", (32, 32), color).save(output, format=format)
+    return output.getvalue()
+
+
+def attachment(url, content_type="image/png", spoiler=False, size=100):
+    return SimpleNamespace(
+        url=url, content_type=content_type, width=32, height=32, size=size,
+        is_spoiler=lambda: spoiler,
+    )
+
+
+def message(content="", attachments=(), author_id=1, guild=None):
+    return SimpleNamespace(
+        content=content, attachments=attachments,
+        author=SimpleNamespace(id=author_id), guild=guild,
+    )
+
+
+def test_loads_repeated_emoji_once_and_first_image_without_exposing_spoilers(monkeypatch):
+    async def download(session, url, limit, budget):
+        if "missing" in url:
+            raise MediaUnavailable("missing")
+        return image_bytes(format="GIF" if ".gif?" in url else "PNG")
+
+    downloader = AsyncMock(side_effect=download)
+    monkeypatch.setattr(media, "_download", downloader)
+    messages = [
+        message(
+            "<:GES_Think:740643171557572731> <:GES_Think:740643171557572731> "
+            "<a:dance:123>",
+            [
+                attachment("https://cdn.discordapp.com/file", content_type="text/plain"),
+                attachment("https://cdn.discordapp.com/first"),
+                attachment("https://cdn.discordapp.com/second"),
+            ],
+        ),
+        message(attachments=[
+            attachment("https://cdn.discordapp.com/secret", spoiler=True),
+            attachment("https://cdn.discordapp.com/other"),
+        ]),
+        message(attachments=[attachment("https://cdn.discordapp.com/missing")]),
+    ]
+
+    result = asyncio.run(media.load_media(messages))
+
+    assert set(result.emojis) == {"740643171557572731", "123"}
+    assert set(result.images) == {0}
+    assert result.images[0].size == (32, 32)
+    assert result.spoilers == {1}
+    assert result.unavailable_images == {2}
+    assert result.unavailable == 1
+    urls = [call.args[1] for call in downloader.await_args_list]
+    assert len(urls) == 4
+    assert "https://cdn.discordapp.com/first" in urls
+    assert any(url.endswith("/123.gif?size=32") for url in urls)
+    assert not any(url.endswith(("/second", "/secret", "/other")) for url in urls)
+
+
+def test_unavailable_emoji_falls_back_to_name(monkeypatch):
+    monkeypatch.setattr(media, "_download", AsyncMock(side_effect=MediaUnavailable("missing")))
+    result = asyncio.run(media.load_media([message("hello <:GES_Think:123>")]))
+    font = ImageFont.truetype(str(FONT), 15)
+    layout = InlineText("hello <:GES_Think:123>", font, 300, result.emojis)
+
+    assert result.unavailable == 1
+    assert layout.wrapped == "hello :GES_Think:"
+
+
+def test_image_count_and_size_limits_are_reported(monkeypatch):
+    monkeypatch.setattr(media, "MAX_IMAGES", 1)
+    downloader = AsyncMock(return_value=image_bytes())
+    monkeypatch.setattr(media, "_download", downloader)
+    messages = [
+        message(attachments=[attachment("https://cdn.discordapp.com/first")]),
+        message(attachments=[attachment("https://cdn.discordapp.com/second")]),
+        message(attachments=[attachment("https://cdn.discordapp.com/large", size=media.MAX_IMAGE_BYTES + 1)]),
+    ]
+
+    result = asyncio.run(media.load_media(messages))
+
+    assert set(result.images) == {0}
+    assert result.unavailable_images == {1, 2}
+    assert result.unavailable == 2
+    downloader.assert_awaited_once()
+
+
+def test_inline_emoji_is_measured_drawn_and_wrapped():
+    font = ImageFont.truetype(str(FONT), 15)
+    emoji = Image.new("RGBA", (16, 16), (255, 0, 254, 255))
+    draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    width = text_width(draw, "hello", font) + 16
+    text = "hello<:GES_Think:123> next"
+    layout = InlineText(text, font, width, {"123": emoji})
+    canvas = Image.new("RGBA", (200, 100), "black")
+
+    layout.render(canvas, ImageDraw.Draw(canvas), (0, 0))
+
+    assert layout.line_count == 2
+    assert layout.lines[0][1] == width
+    assert canvas.getpixel((text_width(draw, "hello", font), layout.line_height - 16)) == (
+        255, 0, 254, 255
+    )
+
+
+def test_missing_emoji_is_named_when_other_emoji_is_available():
+    font = ImageFont.truetype(str(FONT), 15)
+    emoji = Image.new("RGBA", (16, 16), "red")
+    layout = InlineText("<:present:123> <:missing_name:456>", font, 300, {"123": emoji})
+
+    assert ":missing_name:" in layout.lines[0][0]
+    assert all(not isinstance(part, str) or "456" not in part for part in layout.lines[0][0])
+
+
+def test_consecutive_emoji_wrap_without_spaces():
+    font = ImageFont.truetype(str(FONT), 15)
+    emoji = Image.new("RGBA", (16, 16), "red")
+    layout = InlineText("<:smile:123>" * 23, font, 300, {"123": emoji})
+
+    assert layout.line_count == 2
+    assert [width for _, width in layout.lines] == [288, 80]
+    assert sum(len(parts) for parts, _ in layout.lines) == 23
+
+
+def test_animated_media_uses_first_frame_and_rejects_large_images(monkeypatch):
+    output = BytesIO()
+    first = Image.new("RGB", (10, 10), "red")
+    first.save(output, format="GIF", save_all=True, append_images=[Image.new("RGB", (10, 10), "blue")])
+    assert media._decode_image(output.getvalue(), 64).getpixel((0, 0))[:3] == (255, 0, 0)
+    monkeypatch.setattr(media, "MAX_PIXELS", 50)
+    with pytest.raises(MediaUnavailable):
+        media._decode_image(output.getvalue(), 64)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://example.com/image.png", "http://cdn.discordapp.com/x",
+     "https://cdn.discordapp.com@example.com/x", "https://cdn.discordapp.com:444/x"],
+)
+def test_media_download_rejects_untrusted_urls(url):
+    session = SimpleNamespace(get=Mock())
+    with pytest.raises(MediaUnavailable):
+        asyncio.run(media._download(session, url, 100, [0]))
+    session.get.assert_not_called()
+
+
+def test_download_enforces_streaming_limit_and_disables_redirects():
+    class Response:
+        status = 200
+        content_length = None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        @property
+        def content(self):
+            return self
+
+        async def iter_chunked(self, size):
+            yield b"123456"
+            yield b"789012"
+
+    session = SimpleNamespace(get=Mock(return_value=Response()))
+    with pytest.raises(MediaUnavailable):
+        asyncio.run(media._download(session, "https://cdn.discordapp.com/x", 10, [0]))
+    session.get.assert_called_once_with("https://cdn.discordapp.com/x", allow_redirects=False)
+
+
+def test_load_media_streams_and_decodes_discord_assets(monkeypatch):
+    class Response:
+        status = 200
+        content_length = None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        @property
+        def content(self):
+            return self
+
+        async def iter_chunked(self, size):
+            yield image_bytes("blue")
+
+    class Session:
+        def __init__(self, **kwargs):
+            self.get = Mock(return_value=Response())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    session = Session()
+    monkeypatch.setattr(media.aiohttp, "ClientSession", lambda **kwargs: session)
+    item = message("<:test_emoji:123>", [attachment("https://cdn.discordapp.com/image")])
+
+    result = asyncio.run(media.load_media([item]))
+
+    assert result.unavailable == 0
+    assert result.emojis["123"].size == (16, 16)
+    assert result.images[0].getpixel((0, 0)) == (0, 0, 255, 255)
+    assert session.get.call_count == 2
+    assert all(call.kwargs["allow_redirects"] is False for call in session.get.call_args_list)
+
+
+def make_cog():
+    cog = WeeedBot(None)
+    config = SimpleNamespace(
+        max_messages=AsyncMock(return_value=10),
+        background_image=AsyncMock(return_value="beach-paradise-beach-desktop.jpg"),
+        comic_text=AsyncMock(return_value=None),
+        font=AsyncMock(return_value="ComicBD.ttf"),
+    )
+    cog.config = SimpleNamespace(guild=lambda guild: config)
+    return cog
+
+
+def test_image_only_and_inline_emoji_render_in_comic(monkeypatch):
+    emoji = Image.new("RGBA", (16, 16), (255, 0, 254, 255))
+    thumbnail = Image.new("RGBA", (64, 64), (0, 255, 1, 255))
+    monkeypatch.setattr(weeed, "shuffle", lambda chars: None)
+    monkeypatch.setattr(
+        weeed, "load_media", AsyncMock(return_value=ComicMedia(
+            emojis={"123": emoji}, images={1: thumbnail}
+        ))
+    )
+    guild = SimpleNamespace()
+    messages = [
+        message("Hi <:GES_Think:123>!", author_id=1, guild=guild),
+        message("", author_id=2, guild=guild),
+    ]
+
+    async def history(**kwargs):
+        for item in reversed(messages):
+            yield item
+
+    ctx = SimpleNamespace(
+        guild=guild, message=object(), history=history, defer=AsyncMock(), send=AsyncMock()
+    )
+    async def render():
+        await WeeedBot.comic.callback(make_cog(), ctx, 2)
+
+    asyncio.run(render())
+    output = ctx.send.await_args.kwargs["file"]
+    output.fp.seek(0)
+    image = Image.open(output.fp).convert("RGB")
+
+    assert image.size == (450, 300)
+    colors = dict((color, count) for count, color in image.getcolors(450 * 300))
+    assert colors[(255, 0, 254)] == 16 * 16
+    assert colors[(0, 255, 1)] == 64 * 64
+
+
+def test_crowded_message_gets_image_continuation_and_spoiler_marker(monkeypatch):
+    thumbnail = Image.new("RGBA", (64, 64), "green")
+    monkeypatch.setattr(
+        weeed, "load_media", AsyncMock(return_value=ComicMedia(images={0: thumbnail}, spoilers={1}))
+    )
+    guild = SimpleNamespace()
+    messages = [
+        message("word " * 400, author_id=1, guild=guild),
+        message("", author_id=2, guild=guild),
+    ]
+
+    async def build():
+        return await make_cog()._messages_to_comicdata(messages)
+
+    panels, unavailable = asyncio.run(build())
+
+    assert unavailable == 0
+    assert panels[0][0]["image"] is None
+    assert panels[1][0]["image"] is thumbnail
+    assert panels[1][0]["text"] == ""
+    assert panels[2][0]["layout"].wrapped == "[spoiler image omitted]"
+
+
+def test_unavailable_media_is_reported_after_comic(monkeypatch):
+    monkeypatch.setattr(weeed, "shuffle", lambda chars: None)
+    monkeypatch.setattr(
+        weeed, "load_media", AsyncMock(return_value=ComicMedia(
+            unavailable_images={0}, unavailable=1
+        ))
+    )
+    guild = SimpleNamespace()
+    item = message("", author_id=1, guild=guild)
+
+    async def history(**kwargs):
+        yield item
+
+    ctx = SimpleNamespace(
+        guild=guild, message=object(), history=history, defer=AsyncMock(), send=AsyncMock()
+    )
+
+    async def render():
+        await WeeedBot.comic.callback(make_cog(), ctx, 1)
+
+    asyncio.run(render())
+    assert ctx.send.await_count == 2
+    assert ctx.send.await_args_list[0].kwargs["file"].filename == "comic.png"
+    assert "1 media item(s) could not be displayed" in ctx.send.await_args_list[1].args[0]
