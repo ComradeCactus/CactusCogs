@@ -4,9 +4,18 @@ Requires Pillow 9.5 or newer with libraqm support for Unicode emoji. The bundled
 Noto Color Emoji font is used only for emoji, not as a selectable comic text font.
 Its license is included in `data/NOTO_EMOJI_LICENSE`.
 
-Create comics from recent channel messages with either `[p]weeed comic <count> [message_id]`
-or `/weeed comic`. The optional message ID is the last message included in the comic;
-enter it as text in the slash command to preserve the full Discord ID.
+Create comics from recent channel messages with either
+`[p]weeed comic <count> [message_id] [background]` or `/weeed comic`. The optional
+message ID is the last message included in the comic; enter it as text in the slash
+command to preserve the full Discord ID. An optional background overrides the
+moderator-configured background for that comic only. Without a message ID, prefix
+users can put the background immediately after the count and should quote filenames
+containing spaces. The initial configured default is `beach-paradise-beach-desktop.jpg`.
+
+The slash background picker lists image filenames present when the cog was loaded.
+Reload the cog and sync slash commands to refresh it. Discord allows up to 25 choices,
+with filenames no longer than 100 characters; the cog cannot load if those limits
+are exceeded.
 
 Moderators can configure the background, font, message limit, and accompanying text
 with `[p]weeed set` or `/weeed set`.

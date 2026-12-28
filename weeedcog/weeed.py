@@ -1,6 +1,7 @@
 import re
 from io import BytesIO
 from os import listdir
+from pathlib import Path
 from typing import List
 from random import shuffle
 import discord
@@ -14,6 +15,22 @@ from .textwrapper import InlineText, UnicodeEmojiRenderer
 
 
 EMOJI_FONT = "NotoColorEmoji.ttf"
+
+
+def _background_names(directory):
+    extensions = Image.registered_extensions()
+    names = tuple(sorted(
+        path.name for path in directory.iterdir()
+        if path.is_file() and path.suffix.lower() in extensions
+    ))
+    if not names or len(names) > 25 or any(len(name) > 100 for name in names):
+        raise RuntimeError(
+            "The background picker requires 1-25 image files with filenames of at most 100 characters."
+        )
+    return names
+
+
+BACKGROUNDS = _background_names(Path(__file__).parent / "data" / "background")
 
 
 class WeeedBot(commands.Cog):
@@ -306,8 +323,14 @@ class WeeedBot(commands.Cog):
     @discord.app_commands.describe(
         count="Number of messages to include.",
         message_id="Optional ID of the last message to include.",
+        background="Optional background for this comic.",
     )
-    async def comic(self, ctx: commands.Context, count: int, message_id: str = None):
+    @discord.app_commands.choices(
+        background=[discord.app_commands.Choice(name=name, value=name) for name in BACKGROUNDS]
+    )
+    async def comic(
+        self, ctx: commands.Context, count: int, message_id: str = None, background: str = None
+    ):
         """
             Generates a comic using the last specified number of messages. Can optionally send a message ID as well
             and it will grab that message and the specified number prior to it. If "comic_text" option is set,
@@ -318,6 +341,14 @@ class WeeedBot(commands.Cog):
         max_messages = await server_cfg.max_messages()
         background_image = await server_cfg.background_image()
         comic_text = await server_cfg.comic_text()
+
+        if background is None and message_id in BACKGROUNDS:
+            background, message_id = message_id, None
+        if background is not None:
+            if background not in BACKGROUNDS:
+                await ctx.send("That background is not available. Reload the cog to refresh the picker.")
+                return
+            background_image = background
 
         if count > max_messages:
             await ctx.send("Whoa there, shitlord! You expect me to parse _All That Shit_ by _you_?")
