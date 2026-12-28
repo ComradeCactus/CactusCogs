@@ -230,6 +230,21 @@ def test_load_media_streams_and_decodes_discord_assets(monkeypatch):
     assert all(call.kwargs["allow_redirects"] is False for call in session.get.call_args_list)
 
 
+def test_custom_emoji_retains_image_sized_source(monkeypatch):
+    output = BytesIO()
+    Image.new("RGBA", (128, 128), "red").save(output, "PNG")
+    downloader = AsyncMock(return_value=output.getvalue())
+    monkeypatch.setattr(media, "_download", downloader)
+
+    result = asyncio.run(media.load_media([
+        message("inline <:test_emoji:123>"), message("<:test_emoji:123>"),
+    ]))
+
+    assert result.emojis["123"].size == (96, 96)
+    downloader.assert_awaited_once()
+    assert downloader.await_args.args[1].endswith("/123.png?size=128")
+
+
 def make_cog():
     cog = WeeedBot(None)
     config = SimpleNamespace(

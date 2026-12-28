@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
 import pytest
 from PIL import Image, ImageFont, features
 from redbot.core import commands
@@ -130,6 +131,7 @@ def test_sizing_rule_is_applied_in_comic_data(monkeypatch):
     )
     attachment = SimpleNamespace(content_type="text/plain")
     messages = [
+        make_message("😀" * 2, author_id=5),
         make_message("😀" * 7, author_id=1),
         make_message("😀" * 8, author_id=2),
         make_message("<:party:123>" * 7, author_id=3),
@@ -147,7 +149,209 @@ def test_sizing_rule_is_applied_in_comic_data(monkeypatch):
                  if not isinstance(part, str)).size)
         for entry in entries
     ]
-    assert sizes == [21, 16, 21, 16]
+    assert sizes == [21, 21, 16, 21, 16]
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+@pytest.mark.parametrize("content", [" 😀 ", "👩‍💻"])
+def test_single_unicode_emoji_is_an_image(monkeypatch, content):
+    monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([make_message(content)])
+
+    panels, unavailable, errors = asyncio.run(build())
+
+    entry = panels[0][0]
+    assert not unavailable and not errors
+    assert entry["text"] == ""
+    assert max(entry["image"].size) == 96
+
+
+def test_single_custom_emoji_is_rendered_above_character(monkeypatch):
+    custom = Image.new("RGBA", (96, 96), (255, 0, 254, 255))
+    monkeypatch.setattr(
+        weeed, "load_media", AsyncMock(return_value=ComicMedia(emojis={"123": custom}))
+    )
+    monkeypatch.setattr(weeed, "shuffle", lambda chars: None)
+    guild = SimpleNamespace()
+    messages = [make_message("hello", author_id=1), make_message(" <:party:123> ", author_id=2)]
+    for item in messages:
+        item.guild = guild
+
+    async def history(**kwargs):
+        for item in reversed(messages):
+            yield item
+
+    ctx = SimpleNamespace(
+        guild=guild, message=object(), history=history, defer=AsyncMock(), send=AsyncMock()
+    )
+    async def render():
+        await WeeedBot.comic.callback(make_cog(), ctx, 2)
+
+    asyncio.run(render())
+    output = ctx.send.await_args.kwargs["file"]
+    output.fp.seek(0)
+    image = Image.open(output.fp).convert("RGB")
+    colors = dict((color, count) for count, color in image.getcolors(450 * 300))
+    assert colors[(255, 0, 254)] == 96 * 96
+
+
+def test_single_emoji_does_not_replace_text_when_media_is_unavailable(monkeypatch):
+    monkeypatch.setattr(
+        weeed, "load_media", AsyncMock(return_value=ComicMedia(unavailable=1))
+    )
+    async def build():
+        return await make_cog()._messages_to_comicdata([make_message("<:party:123>")])
+
+    panels, unavailable, errors = asyncio.run(build())
+    assert unavailable == 1 and not errors
+    assert panels[0][0]["image"] is None
+    assert panels[0][0]["layout"].wrapped == ":party:"
+
+
+def forwarded_message(content, attachments=(), outer_content="", outer_attachments=()):
+    item = make_message(outer_content, outer_attachments)
+    item.message_snapshots = [SimpleNamespace(content=content, attachments=attachments)]
+    return item
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+def test_forwarded_text_uses_original_formatting_and_handles_unknown_mentions(monkeypatch):
+    monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    item = forwarded_message("Hi <@123> in <#456>: https://example.com/secret")
+    item.guild = SimpleNamespace(get_member=lambda _: None, get_channel=lambda _: None)
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([item])
+
+    panels, unavailable, errors = asyncio.run(build())
+    assert not unavailable and not errors
+    assert panels[0][0]["text"] == "⏩ Hi @user-123 in #channel-456: 🔗 example.com"
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+def test_forwarded_custom_emoji_and_image_are_loaded_from_snapshot(monkeypatch):
+    output = BytesIO()
+    Image.new("RGBA", (128, 128), "red").save(output, "PNG")
+    downloader = AsyncMock(return_value=output.getvalue())
+    monkeypatch.setattr(media, "_download", downloader)
+    image = SimpleNamespace(
+        content_type="image/png", width=128, height=128, size=100,
+        url="https://cdn.discordapp.com/image", is_spoiler=lambda: False,
+    )
+    messages = [
+        forwarded_message("<:party:123>"),
+        forwarded_message("picture", [image]),
+    ]
+
+    async def build():
+        return await make_cog()._messages_to_comicdata(messages)
+
+    panels, unavailable, errors = asyncio.run(build())
+    entries = [entry for panel in panels for entry in panel]
+    assert not unavailable and not errors
+    assert [entry["text"] for entry in entries] == ["⏩", "⏩ picture"]
+    assert [entry["image"].size for entry in entries] == [(96, 96), (96, 96)]
+    urls = [call.args[1] for call in downloader.await_args_list]
+    assert any(url.endswith("/123.png?size=128") for url in urls)
+    assert "https://cdn.discordapp.com/image" in urls
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+def test_forwarded_video_and_unicode_emoji_keep_regular_behavior(monkeypatch):
+    monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    video = SimpleNamespace(content_type="video/mp4", filename="video.mp4")
+    messages = [forwarded_message("", [video]), forwarded_message("😀")]
+
+    async def build():
+        return await make_cog()._messages_to_comicdata(messages)
+
+    panels, unavailable, errors = asyncio.run(build())
+    entries = [entry for panel in panels for entry in panel]
+    assert not unavailable and not errors
+    assert entries[0]["text"] == "⏩ 📹"
+    assert entries[1]["text"] == "⏩"
+    assert max(entries[1]["image"].size) == 96
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+@pytest.mark.parametrize(("count", "size"), [(2, 21), (8, 16)])
+def test_forward_marker_does_not_change_emoji_only_sizing(monkeypatch, count, size):
+    monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    item = forwarded_message("😀" * count)
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([item])
+
+    panels, unavailable, errors = asyncio.run(build())
+    assert not unavailable and not errors
+    parts = panels[0][0]["layout"].lines[0][0]
+    assert [max(part.size) for part in parts if not isinstance(part, str)] == [size] * (count + 1)
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+def test_discord_snapshot_objects_are_processed(monkeypatch):
+    monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    item = make_message("")
+    item.message_snapshots = [discord.MessageSnapshot(state=None, data={
+        "type": 0, "content": "Forwarded text", "embeds": [], "attachments": [],
+        "timestamp": "2026-01-01T00:00:00+00:00", "edited_timestamp": None,
+    })]
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([item])
+
+    panels, unavailable, errors = asyncio.run(build())
+    assert not unavailable and not errors
+    assert panels[0][0]["text"] == "⏩ Forwarded text"
+
+
+@pytest.mark.skipif(not features.check("raqm"), reason="Pillow lacks libraqm")
+def test_forwarded_emoji_image_is_in_sent_comic(monkeypatch):
+    custom = Image.new("RGBA", (96, 96), (255, 0, 254, 255))
+    monkeypatch.setattr(
+        weeed, "load_media", AsyncMock(return_value=ComicMedia(emojis={"123": custom}))
+    )
+    monkeypatch.setattr(weeed, "shuffle", lambda chars: None)
+    guild = SimpleNamespace()
+    item = forwarded_message("<:party:123>")
+    item.guild = guild
+
+    async def history(**kwargs):
+        yield item
+
+    ctx = SimpleNamespace(
+        guild=guild, message=object(), history=history, defer=AsyncMock(), send=AsyncMock()
+    )
+
+    async def render():
+        await WeeedBot.comic.callback(make_cog(), ctx, 1)
+
+    asyncio.run(render())
+    output = ctx.send.await_args.kwargs["file"]
+    output.fp.seek(0)
+    image = Image.open(output.fp).convert("RGB")
+    colors = dict((color, count) for count, color in image.getcolors(450 * 300))
+    assert colors[(255, 0, 254)] == 96 * 96
+
+
+def test_forward_snapshots_keep_outer_content_and_missing_snapshot_is_visible(monkeypatch):
+    monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
+    item = forwarded_message("first", outer_content="caption")
+    item.message_snapshots.append(SimpleNamespace(content="second", attachments=()))
+    missing = make_message("")
+    missing.reference = SimpleNamespace(type=SimpleNamespace(name="forward"))
+
+    async def build():
+        return await make_cog()._messages_to_comicdata([item, missing])
+
+    panels, unavailable, _ = asyncio.run(build())
+    entries = [entry for panel in panels for entry in panel]
+    assert not unavailable
+    assert [entry["text"] for entry in entries] == [
+        "caption", "⏩ first", "⏩ second", "⏩ [forwarded message unavailable]",
+    ]
 
 
 @pytest.mark.parametrize(

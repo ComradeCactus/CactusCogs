@@ -11,15 +11,21 @@ enter it as text in the slash command to preserve the full Discord ID.
 Moderators can configure the background, font, message limit, and accompanying text
 with `[p]weeed set` or `/weeed set`.
 
-Unicode and custom Discord emoji are rendered inline. Messages containing only one
-to seven emoji and whitespace, with no attachments, use 21-pixel emoji; other messages
-use 16-pixel emoji. The first image attachment is shown above its character at up to
-96 × 96 pixels. Animated media uses its first frame. Image links and embedded previews
-are not included. Spoiler images are omitted and marked in the comic.
+Unicode and custom Discord emoji are rendered inline. A message containing only one
+emoji and whitespace, with no attachments, shows it above the character at up to
+96 × 96 pixels, like an image. Messages containing two to seven emoji and whitespace,
+with no attachments, use 21-pixel emoji; other messages use 16-pixel emoji. The first
+image attachment is shown above its character at up to 96 × 96 pixels. Animated media
+uses its first frame. Image links and embedded previews are not included. Spoiler
+images are omitted and marked in the comic.
 
 Video-only attachments are represented by a camera emoji without downloading the
 video. Links in message text are reduced to a link emoji and hostname; their paths,
 queries, fragments, credentials, and ports are not rendered or fetched.
+
+Forwarded messages use the forwarder's character and are prefixed with ⏩. Their
+text, emoji, and attachments are handled like ordinary messages. Forwarded-message
+snapshots require discord.py 2.5 or newer.
 
 Unavailable or oversized media is marked or replaced with its emoji name, and reported
 after the comic. Downloads are limited to 50 distinct custom emoji, 40 images, and

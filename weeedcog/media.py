@@ -107,15 +107,19 @@ async def load_media(messages):
     emoji_urls = {}
     image_urls = {}
     for index, message in enumerate(messages):
+        emoji_size = 128 if not message.attachments and EMOJI_RE.fullmatch(message.content.strip()) else 32
         for match in EMOJI_RE.finditer(message.content):
             animated, _, emoji_id = match.groups()
-            if emoji_id in emoji_urls:
+            if emoji_id in emoji_urls and emoji_urls[emoji_id][1] >= emoji_size:
                 continue
-            if len(emoji_urls) >= MAX_EMOJIS:
+            if emoji_id not in emoji_urls and len(emoji_urls) >= MAX_EMOJIS:
                 result.unavailable += 1
                 continue
             extension = "gif" if animated else "png"
-            emoji_urls[emoji_id] = f"https://cdn.discordapp.com/emojis/{emoji_id}.{extension}?size=32"
+            emoji_urls[emoji_id] = (
+                f"https://cdn.discordapp.com/emojis/{emoji_id}.{extension}?size={emoji_size}",
+                emoji_size,
+            )
         attachment = _image_attachment(message)
         if attachment is None:
             continue
@@ -137,14 +141,14 @@ async def load_media(messages):
     async with aiohttp.ClientSession(
         timeout=timeout, auto_decompress=False, headers={"Accept-Encoding": "identity"}
     ) as session:
-        async def fetch(key, url, is_emoji):
+        async def fetch(key, url, is_emoji, size):
             async with semaphore:
                 try:
                     data = await _download(
                         session, url, MAX_EMOJI_BYTES if is_emoji else MAX_IMAGE_BYTES, budget
                     )
                     image = await asyncio.get_running_loop().run_in_executor(
-                        None, _decode_image, data, 32 if is_emoji else 96
+                        None, _decode_image, data, size
                     )
                 except (MediaUnavailable, aiohttp.ClientError, asyncio.TimeoutError):
                     result.unavailable += 1
@@ -159,9 +163,10 @@ async def load_media(messages):
                     result.images[key] = image
 
         tasks = [
-            asyncio.create_task(fetch(key, url, True)) for key, url in emoji_urls.items()
+            asyncio.create_task(fetch(key, url, True, 96 if size == 128 else 32))
+            for key, (url, size) in emoji_urls.items()
         ] + [
-            asyncio.create_task(fetch(key, url, False)) for key, url in image_urls.items()
+            asyncio.create_task(fetch(key, url, False, 96)) for key, url in image_urls.items()
         ]
         try:
             await asyncio.wait_for(asyncio.gather(*tasks), timeout=30)

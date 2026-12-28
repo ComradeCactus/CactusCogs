@@ -8,7 +8,7 @@ from redbot.core import commands, Config, checks
 from redbot.core.data_manager import bundled_data_path
 from redbot.core.bot import Red
 from PIL import Image, ImageOps, ImageDraw, ImageFont
-from .formatting import emoji_only_size, format_urls
+from .formatting import emoji_only_size, emoji_spans, format_urls
 from .media import is_video_only, load_media
 from .textwrapper import InlineText, UnicodeEmojiRenderer
 
@@ -151,18 +151,26 @@ class WeeedBot(commands.Cog):
     @staticmethod
     def _sanitize_usernames(guild, text):
         regex = re.compile(r"(?:<@!?)([0-9]+)(?:>)")
+        def display_name(match):
+            member = guild.get_member(int(match.group(1)))
+            return member.display_name if member else f"@user-{match.group(1)}"
+
         result = re.sub(
                     regex,
-                    lambda m: guild.get_member(int(m.group(1))).display_name,
+                    display_name,
                     text)
         return result
 
     @staticmethod
     def _sanitize_channelnames(guild, text):
         regex = re.compile(r"(?:<#)([0-9]+)(?:>)")
+        def channel_name(match):
+            channel = guild.get_channel(int(match.group(1)))
+            return f"#{channel.name}" if channel else f"#channel-{match.group(1)}"
+
         result = re.sub(
                     regex,
-                    lambda m: f"#{guild.get_channel(int(m.group(1))).name}",
+                    channel_name,
                     text
                     )
         return result
@@ -173,20 +181,46 @@ class WeeedBot(commands.Cog):
         panel = []
         if not messages:
             return comic, 0, []
+        entries = []
+        for action in messages:
+            snapshots = getattr(action, "message_snapshots", ())
+            reference = getattr(action, "reference", None)
+            is_forward = getattr(getattr(reference, "type", None), "name", None) == "forward"
+            if not snapshots:
+                entries.append((action, action, is_forward, is_forward))
+            else:
+                if action.content.strip() or action.attachments:
+                    entries.append((action, action, False, False))
+                entries.extend((action, snapshot, True, False) for snapshot in snapshots)
         guild_font = await self.config.guild(messages[0].guild).font()
         font = self._get_font(guild_font)
-        media = await load_media(messages)
+        media = await load_media([source for _, source, _, _ in entries])
         unicode_renderer = UnicodeEmojiRenderer(f"{self.datapath}/font/{EMOJI_FONT}")
-        for index, action in enumerate(messages):
-            this_text = "📹" if is_video_only(action) else format_urls(action.content)
+        for index, (action, source, forwarded, missing_snapshot) in enumerate(entries):
+            this_text = "📹" if is_video_only(source) else format_urls(source.content)
             this_text = self._sanitize_usernames(action.guild, this_text)
             this_text = self._sanitize_channelnames(action.guild, this_text)
+            image = media.images.get(index)
+            content = source.content.strip()
+            spans = emoji_spans(content) if not source.attachments else []
+            if len(spans) == 1 and spans[0].value == content:
+                span = spans[0]
+                if span.custom_id is not None:
+                    image = media.emojis.get(span.custom_id)
+                else:
+                    image = unicode_renderer.render(span.value, 96)
+                if image is not None:
+                    this_text = ""
+            if missing_snapshot:
+                this_text = f"{this_text}\n[forwarded message unavailable]".strip()
+            if forwarded:
+                this_text = f"⏩ {this_text}".rstrip()
             if index in media.spoilers:
                 this_text = f"{this_text}\n[spoiler image omitted]".strip()
             elif index in media.unavailable_images:
                 this_text = f"{this_text}\n[image unavailable]".strip()
             if panel and (
-                action.author == messages[index-1].author or panel[0]['layout'].line_count > 3
+                action.author == entries[index-1][0].author or panel[0]['layout'].line_count > 3
             ):
                 comic.append(panel)
                 panel = []
@@ -195,9 +229,9 @@ class WeeedBot(commands.Cog):
                 'id': action.author.id,
                 'layout': InlineText(
                     this_text, font, self.text_width, media.emojis, unicode_renderer,
-                    emoji_only_size(action.content, action.attachments),
+                    emoji_only_size(source.content, source.attachments),
                 ),
-                'image': media.images.get(index),
+                'image': image,
             })
             if len(panel) == 2:
                 comic.append(panel)
