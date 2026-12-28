@@ -573,7 +573,7 @@ def test_image_only_and_inline_emoji_render_in_comic(monkeypatch):
             emojis={"123": emoji}, images={1: thumbnail}
         ))
     )
-    guild = SimpleNamespace()
+    guild = SimpleNamespace(filesize_limit=8_000_000)
     messages = [
         message("Hi <:GES_Think:123>!", author_id=1, guild=guild),
         message("", author_id=2, guild=guild),
@@ -631,7 +631,7 @@ def test_unavailable_media_is_reported_after_comic(monkeypatch):
             unavailable_images={0}, unavailable=1
         ))
     )
-    guild = SimpleNamespace()
+    guild = SimpleNamespace(filesize_limit=8_000_000)
     item = message("", author_id=1, guild=guild)
 
     async def history(**kwargs):

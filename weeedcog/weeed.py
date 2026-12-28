@@ -15,6 +15,8 @@ from .textwrapper import InlineText, UnicodeEmojiRenderer
 
 
 EMOJI_FONT = "NotoColorEmoji.ttf"
+MAX_REPLY_DEPTH = 5
+MAX_COMIC_PIXELS = 32_000_000
 
 
 def _background_names(directory):
@@ -31,6 +33,49 @@ def _background_names(directory):
 
 
 BACKGROUNDS = _background_names(Path(__file__).parent / "data" / "background")
+
+
+async def _include_reply_context(messages, channel):
+    result = list(messages)
+    known = {message.id: message for message in messages}
+    unavailable = set()
+
+    for selected in messages:
+        current = selected
+        visited = {selected.id}
+        for _ in range(MAX_REPLY_DEPTH):
+            reference = current.reference
+            if (
+                current.author.bot
+                or current.type != discord.MessageType.reply
+                or reference is None
+                or getattr(getattr(reference, "type", None), "value", 0) != 0
+                or reference.channel_id != channel.id
+                or reference.message_id is None
+                or reference.message_id in visited
+                or reference.message_id in unavailable
+            ):
+                break
+
+            target_id = reference.message_id
+            target = known.get(target_id)
+            if target is None:
+                target = reference.resolved
+                if isinstance(target, discord.DeletedReferencedMessage):
+                    unavailable.add(target_id)
+                    break
+                if target is None:
+                    try:
+                        target = await channel.fetch_message(target_id)
+                    except (discord.NotFound, discord.Forbidden):
+                        unavailable.add(target_id)
+                        break
+                known[target_id] = target
+                index = next(i for i, message in enumerate(result) if message.id == current.id)
+                result.insert(index, target)
+            visited.add(target_id)
+            current = target
+    return result
 
 
 class WeeedBot(commands.Cog):
@@ -324,12 +369,18 @@ class WeeedBot(commands.Cog):
         count="Number of messages to include.",
         message_id="Optional ID of the last message to include.",
         background="Optional background for this comic.",
+        background_crop="Show the default crop or the full background.",
     )
     @discord.app_commands.choices(
-        background=[discord.app_commands.Choice(name=name, value=name) for name in BACKGROUNDS]
+        background=[discord.app_commands.Choice(name=name, value=name) for name in BACKGROUNDS],
+        background_crop=[
+            discord.app_commands.Choice(name="default", value="default"),
+            discord.app_commands.Choice(name="full", value="full"),
+        ],
     )
     async def comic(
-        self, ctx: commands.Context, count: int, message_id: str = None, background: str = None
+        self, ctx: commands.Context, count: int, message_id: str = None,
+        background: str = None, background_crop: str = "default"
     ):
         """
             Generates a comic using the last specified number of messages. Can optionally send a message ID as well
@@ -342,8 +393,15 @@ class WeeedBot(commands.Cog):
         background_image = await server_cfg.background_image()
         comic_text = await server_cfg.comic_text()
 
+        if background in ("default", "full") and background_crop == "default":
+            background, background_crop = None, background
+        if message_id in ("default", "full") and background is None and background_crop == "default":
+            message_id, background_crop = None, message_id
         if background is None and message_id in BACKGROUNDS:
             background, message_id = message_id, None
+        if background_crop not in ("default", "full"):
+            await ctx.send("Background crop must be `default` or `full`.")
+            return
         if background is not None:
             if background not in BACKGROUNDS:
                 await ctx.send("That background is not available. Reload the cog to refresh the picker.")
@@ -403,15 +461,18 @@ class WeeedBot(commands.Cog):
         if not messages:
             await ctx.send("There are no messages to include in a comic.")
             return
+        if any(getattr(message, "reference", None) for message in messages):
+            messages = await _include_reply_context(messages, ctx.channel)
         comic, unavailable_media, unicode_errors = await self._messages_to_comicdata(messages)
         # These have been the defaults since the dawn of time. Do we ever want
         # to make them configurable? That would require some other changes too.
         panel_width = 450
         panel_height = 300
         # Create a canvas for us to put our stuff in
-        # TODO: look into the bug where over 100 messages breaks this somehow?
-        # No issue filed for the above todo yet
         canvas_height = panel_height*len(comic)
+        if panel_width * canvas_height > MAX_COMIC_PIXELS:
+            await ctx.send("The comic is too large to render. Try selecting fewer messages.")
+            return
         canvas = Image.new("RGBA", (panel_width, canvas_height))
         # canvas_bytes is the in-memory image since we can't use the Image
         # object directly as our attached file.
@@ -423,6 +484,8 @@ class WeeedBot(commands.Cog):
         # option should be to pick a random background and use it for every
         # panel, and maybe even one last option of a random background per panel
         background = Image.open(f"{self.datapath}/background/{background_image}").convert("RGBA")
+        if background_crop == "full":
+            background = background.resize((panel_width, panel_height), Image.Resampling.LANCZOS)
         # Create our Draw object
         draw = ImageDraw.Draw(canvas)
         # This is the top and sides margin size for text and characters
@@ -439,8 +502,12 @@ class WeeedBot(commands.Cog):
         char_img_map = {}
         all_chars = listdir(f"{self.datapath}/char")
         shuffle(all_chars)
+        loaded_chars = {}
         for inc, id in enumerate(author_ids):
-            char_img_map[id] = Image.open(f"{self.datapath}/char/{all_chars[inc]}")
+            filename = all_chars[inc % len(all_chars)]
+            if filename not in loaded_chars:
+                loaded_chars[filename] = Image.open(f"{self.datapath}/char/{filename}")
+            char_img_map[id] = loaded_chars[filename]
         # I think instead of iterating against a range like this, we should
         # probably iterate against the comic object directly?
         # This is where things get messy tbh, lots of possible refactoring and
@@ -537,6 +604,13 @@ class WeeedBot(commands.Cog):
             draw.line([(0, bottom_edge-1), (panel_width, bottom_edge-1)], width=4, fill="black")
         # Write the Image object to our BytesIO file-in-memory object
         canvas.save(canvas_bytes, format="PNG")
+        interaction = getattr(ctx, "interaction", None)
+        upload_limit = ctx.guild.filesize_limit
+        if interaction is not None:
+            upload_limit = min(upload_limit, getattr(interaction, "filesize_limit", upload_limit))
+        if canvas_bytes.tell() > upload_limit:
+            await ctx.send("The comic is too large to upload. Try selecting fewer messages.")
+            return
         # Send the file away~~
         # TODO: make the filename a unique hash or something so that we can
         # also store comic data under the same name with a different extension

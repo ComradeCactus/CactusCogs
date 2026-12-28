@@ -91,7 +91,7 @@ def test_missing_shaping_support_is_reported_to_command_user(monkeypatch):
     monkeypatch.setattr(textwrapper.features, "check", lambda name: False)
     monkeypatch.setattr(weeed, "load_media", AsyncMock(return_value=ComicMedia()))
     monkeypatch.setattr(weeed, "shuffle", lambda chars: None)
-    guild = SimpleNamespace()
+    guild = SimpleNamespace(filesize_limit=8_000_000)
     item = make_message("😀")
     item.guild = guild
 
@@ -174,7 +174,7 @@ def test_single_custom_emoji_is_rendered_above_character(monkeypatch):
         weeed, "load_media", AsyncMock(return_value=ComicMedia(emojis={"123": custom}))
     )
     monkeypatch.setattr(weeed, "shuffle", lambda chars: None)
-    guild = SimpleNamespace()
+    guild = SimpleNamespace(filesize_limit=8_000_000)
     messages = [make_message("hello", author_id=1), make_message(" <:party:123> ", author_id=2)]
     for item in messages:
         item.guild = guild
@@ -316,7 +316,7 @@ def test_forwarded_emoji_image_is_in_sent_comic(monkeypatch):
         weeed, "load_media", AsyncMock(return_value=ComicMedia(emojis={"123": custom}))
     )
     monkeypatch.setattr(weeed, "shuffle", lambda chars: None)
-    guild = SimpleNamespace()
+    guild = SimpleNamespace(filesize_limit=8_000_000)
     item = forwarded_message("<:party:123>")
     item.guild = guild
 

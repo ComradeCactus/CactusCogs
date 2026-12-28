@@ -5,12 +5,22 @@ Noto Color Emoji font is used only for emoji, not as a selectable comic text fon
 Its license is included in `data/NOTO_EMOJI_LICENSE`.
 
 Create comics from recent channel messages with either
-`[p]weeed comic <count> [message_id] [background]` or `/weeed comic`. The optional
+`[p]weeed comic <count> [message_id] [background] [background_crop]` or `/weeed comic`. The optional
 message ID is the last message included in the comic; enter it as text in the slash
 command to preserve the full Discord ID. An optional background overrides the
 moderator-configured background for that comic only. Without a message ID, prefix
 users can put the background immediately after the count and should quote filenames
 containing spaces. The initial configured default is `beach-paradise-beach-desktop.jpg`.
+The optional `background_crop` is `default` for the existing crop or `full` to
+stretch the whole background across each panel. Prefix users may omit the message
+ID and background when specifying the crop mode.
+
+For replies by users, the comic also includes up to five messages in the reply
+chain, without counting them against the requested message count. Messages already
+included are not duplicated or moved. Deleted or inaccessible originals are omitted.
+Bot messages can be included, but their own reply chains are not followed.
+Comics are limited to 32 million pixels and the applicable Discord upload limit;
+if the result is too large, select fewer messages.
 
 The slash background picker lists image filenames present when the cog was loaded.
 Reload the cog and sync slash commands to refresh it. Discord allows up to 25 choices,
